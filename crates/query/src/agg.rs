@@ -18,8 +18,10 @@ use crate::error::Error;
 ///
 /// Integer division truncates toward zero; since ts ≥ range_start is
 /// guaranteed by the range scan, this is always a non-negative bucket index.
+use std::collections::{BTreeMap, BinaryHeap};
+
 use format::types::SymbolId;
-use storage::ColumnBatch;
+use storage::{ColumnBatch, ScanChunk};
 
 // ── OHLCV ─────────────────────────────────────────────────────────────────────
 
@@ -87,8 +89,27 @@ pub fn ohlcv<I>(
 where
     I: Iterator<Item = Result<ColumnBatch, Error>>,
 {
-    use std::collections::BTreeMap;
+    ohlcv_chunks(
+        batches.map(|b| b.map(ScanChunk::Batch)),
+        symbol_id,
+        range_start,
+        range_end,
+        interval_ns,
+    )
+}
 
+/// `ohlcv` over the output of `Engine::scan_blocks` (see `scan::BlockScan`).
+/// Decodes ts, price and size of each segment block, never side or trade_id.
+pub fn ohlcv_chunks<I>(
+    chunks: I,
+    symbol_id: SymbolId,
+    range_start: i64,
+    range_end: i64,
+    interval_ns: i64,
+) -> Result<Vec<Bar>, Error>
+where
+    I: Iterator<Item = Result<ScanChunk, Error>>,
+{
     if interval_ns <= 0 {
         return Err(Error::InvalidInterval(interval_ns));
     }
@@ -99,18 +120,59 @@ where
         });
     }
 
-    let mut bars: BTreeMap<i64, Bar> = BTreeMap::new();
+    let mut bars = BarBuilder {
+        bars: BTreeMap::new(),
+        range_start,
+        range_end,
+        interval_ns,
+    };
 
-    for batch_result in batches {
-        let batch = batch_result?;
-        if batch.symbol_id != symbol_id {
+    for chunk in chunks {
+        let chunk = chunk?;
+        if chunk.symbol_id() != symbol_id {
             continue;
         }
+        match chunk {
+            ScanChunk::Block(block) => {
+                // Every row needs its ts to find its bar, so ts is always
+                // decoded here.
+                let ts = block.decode_ts()?;
+                let price = block.decode_price_mantissa()?;
+                let size = block.decode_size()?;
+                bars.add_rows(&ts, &price, block.exponent, &size);
+            }
+            ScanChunk::Batch(batch) => {
+                bars.add_rows(
+                    &batch.ts,
+                    &batch.price_mantissa,
+                    batch.exponent,
+                    &batch.size,
+                );
+            }
+        }
+    }
 
-        let scale = 10f64.powi(batch.exponent as i32);
+    // BTreeMap iterates in key order, so bars are already ts-sorted.
+    Ok(bars.bars.into_values().collect())
+}
 
-        for i in 0..batch.ts.len() {
-            let ts = batch.ts[i];
+/// The bars built so far, keyed by bucket start ts (see `ohlcv`).
+struct BarBuilder {
+    bars: BTreeMap<i64, Bar>,
+    range_start: i64,
+    range_end: i64,
+    interval_ns: i64,
+}
+
+impl BarBuilder {
+    /// Adds each row with `range_start <= ts < range_end` to its bar. The
+    /// slices are columns of the same rows.
+    fn add_rows(&mut self, ts: &[i64], price_mantissa: &[i64], exponent: i8, size: &[u64]) {
+        let scale = 10f64.powi(exponent as i32);
+        let (range_start, range_end, interval_ns) =
+            (self.range_start, self.range_end, self.interval_ns);
+
+        for (i, &ts) in ts.iter().enumerate() {
             if ts < range_start || ts >= range_end {
                 continue;
             }
@@ -130,10 +192,11 @@ where
             // already valid i64 values (ts passed the range filter above).
             let bucket_ts = bucket_ts_wide as i64;
 
-            let price = batch.price_mantissa[i] as f64 * scale;
-            let size = batch.size[i];
+            let price = price_mantissa[i] as f64 * scale;
+            let size = size[i];
 
-            bars.entry(bucket_ts)
+            self.bars
+                .entry(bucket_ts)
                 .and_modify(|bar| {
                     // Update existing bar — branch-light hot path.
                     if price > bar.high {
@@ -159,9 +222,6 @@ where
                 });
         }
     }
-
-    // BTreeMap iterates in key order, so bars are already ts-sorted.
-    Ok(bars.into_values().collect())
 }
 
 // ── VWAP ──────────────────────────────────────────────────────────────────────
@@ -181,6 +241,28 @@ pub fn vwap<I>(
 where
     I: Iterator<Item = Result<ColumnBatch, Error>>,
 {
+    vwap_chunks(
+        batches.map(|b| b.map(ScanChunk::Batch)),
+        symbol_id,
+        range_start,
+        range_end,
+    )
+}
+
+/// `vwap` over the output of `Engine::scan_blocks` (see `scan::BlockScan`).
+///
+/// Decodes price and size of each segment block. It decodes ts only for a
+/// block that sticks out of the range: when the block's zone map shows all
+/// its rows are in range, no row needs a ts check.
+pub fn vwap_chunks<I>(
+    chunks: I,
+    symbol_id: SymbolId,
+    range_start: i64,
+    range_end: i64,
+) -> Result<Option<f64>, Error>
+where
+    I: Iterator<Item = Result<ScanChunk, Error>>,
+{
     if range_start > range_end {
         return Err(Error::InvalidRange {
             start: range_start,
@@ -188,34 +270,90 @@ where
         });
     }
 
-    let mut price_volume_sum: f64 = 0.0;
-    let mut total_volume: u64 = 0;
+    let mut sums = VwapSums {
+        price_volume_sum: 0.0,
+        total_volume: 0,
+        range_start,
+        range_end,
+    };
 
-    for batch_result in batches {
-        let batch = batch_result?;
-        if batch.symbol_id != symbol_id {
+    for chunk in chunks {
+        let chunk = chunk?;
+        if chunk.symbol_id() != symbol_id {
             continue;
         }
-
-        let scale = 10f64.powi(batch.exponent as i32);
-
-        // Inner loop — auto-vectorizable (independent per row).
-        for i in 0..batch.ts.len() {
-            let ts = batch.ts[i];
-            if ts < range_start || ts > range_end {
-                continue;
+        match chunk {
+            ScanChunk::Block(block) => {
+                let price = block.decode_price_mantissa()?;
+                let size = block.decode_size()?;
+                if block.all_rows_within(range_start, range_end) {
+                    sums.add_all_rows(&price, block.exponent, &size);
+                } else {
+                    let ts = block.decode_ts()?;
+                    sums.add_rows_in_range(&ts, &price, block.exponent, &size);
+                }
             }
-            let price = batch.price_mantissa[i] as f64 * scale;
-            let size = batch.size[i];
-            price_volume_sum += price * size as f64;
-            total_volume += size;
+            ScanChunk::Batch(batch) => {
+                sums.add_rows_in_range(
+                    &batch.ts,
+                    &batch.price_mantissa,
+                    batch.exponent,
+                    &batch.size,
+                );
+            }
         }
     }
 
-    if total_volume == 0 {
+    if sums.total_volume == 0 {
         Ok(None)
     } else {
-        Ok(Some(price_volume_sum / total_volume as f64))
+        Ok(Some(sums.price_volume_sum / sums.total_volume as f64))
+    }
+}
+
+/// Running VWAP sums over `[range_start, range_end]` (both ends included).
+///
+/// Both `add_*` methods add rows in their order, with the same arithmetic, so
+/// skipping the ts check for a block changes nothing in the result, down to
+/// the last bit.
+struct VwapSums {
+    price_volume_sum: f64,
+    total_volume: u64,
+    range_start: i64,
+    range_end: i64,
+}
+
+impl VwapSums {
+    fn add(&mut self, price_mantissa: i64, scale: f64, size: u64) {
+        let price = price_mantissa as f64 * scale;
+        self.price_volume_sum += price * size as f64;
+        self.total_volume += size;
+    }
+
+    /// Adds every row. Only for rows already known to be in range.
+    fn add_all_rows(&mut self, price_mantissa: &[i64], exponent: i8, size: &[u64]) {
+        let scale = 10f64.powi(exponent as i32);
+        for (&m, &s) in price_mantissa.iter().zip(size) {
+            self.add(m, scale, s);
+        }
+    }
+
+    /// Adds the rows whose ts is in range. The slices are columns of the
+    /// same rows.
+    fn add_rows_in_range(
+        &mut self,
+        ts: &[i64],
+        price_mantissa: &[i64],
+        exponent: i8,
+        size: &[u64],
+    ) {
+        let scale = 10f64.powi(exponent as i32);
+        for (i, &ts) in ts.iter().enumerate() {
+            if ts < self.range_start || ts > self.range_end {
+                continue;
+            }
+            self.add(price_mantissa[i], scale, size[i]);
+        }
     }
 }
 
@@ -255,6 +393,32 @@ pub fn top_n_by_volume<I>(
 where
     I: Iterator<Item = Result<ColumnBatch, Error>>,
 {
+    top_n_by_volume_chunks(
+        batches.map(|b| b.map(ScanChunk::Batch)),
+        symbol_id,
+        range_start,
+        range_end,
+        n,
+    )
+}
+
+/// `top_n_by_volume` over the output of `Engine::scan_blocks` (see
+/// `scan::BlockScan`).
+///
+/// Decodes size of each segment block first. Then it decodes ts and
+/// trade_id only if some in-range row of the block could enter the top N
+/// (see `TopN::might_take_a_row`). ts is also decoded up front for a block
+/// that sticks out of the range, to tell which rows are in it.
+pub fn top_n_by_volume_chunks<I>(
+    chunks: I,
+    symbol_id: SymbolId,
+    range_start: i64,
+    range_end: i64,
+    n: usize,
+) -> Result<Vec<TopNEntry>, Error>
+where
+    I: Iterator<Item = Result<ScanChunk, Error>>,
+{
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -265,42 +429,112 @@ where
         });
     }
 
-    use std::collections::BinaryHeap;
+    let mut top = TopN {
+        heap: BinaryHeap::with_capacity(n + 1),
+        n,
+        range_start,
+        range_end,
+    };
 
-    // TopNEntry::Ord is "volume DESC" — so smaller volume = "greater" in this Ord.
-    // BinaryHeap<TopNEntry> is a max-heap in TopNEntry::Ord, meaning it pops the
-    // entry with the SMALLEST volume first.  This is exactly what we need: we keep
-    // the N largest-volume entries by evicting the smallest when the heap grows past N.
-    let mut heap: BinaryHeap<TopNEntry> = BinaryHeap::with_capacity(n + 1);
-
-    for batch_result in batches {
-        let batch = batch_result?;
-        if batch.symbol_id != symbol_id {
+    for chunk in chunks {
+        let chunk = chunk?;
+        if chunk.symbol_id() != symbol_id {
             continue;
         }
-
-        for i in 0..batch.ts.len() {
-            let ts = batch.ts[i];
-            if ts < range_start || ts > range_end {
-                continue;
+        match chunk {
+            ScanChunk::Block(block) => {
+                let size = block.decode_size()?;
+                // `None` means the zone map shows every row is in range.
+                let filter_ts = if block.all_rows_within(range_start, range_end) {
+                    None
+                } else {
+                    Some(block.decode_ts()?)
+                };
+                if !top.might_take_a_row(filter_ts.as_deref(), &size) {
+                    continue;
+                }
+                let ts = match filter_ts {
+                    Some(ts) => ts,
+                    None => block.decode_ts()?,
+                };
+                let trade_id = block.decode_trade_id()?;
+                top.add_rows(&ts, &size, &trade_id);
             }
-            let entry = TopNEntry {
-                trade_id: batch.trade_id[i],
-                ts,
-                volume: batch.size[i],
-            };
-
-            heap.push(entry);
-            if heap.len() > n {
-                heap.pop(); // evict the entry with smallest volume
+            ScanChunk::Batch(batch) => {
+                top.add_rows(&batch.ts, &batch.size, &batch.trade_id);
             }
         }
     }
 
     // Collect and sort descending by volume.
-    let mut result: Vec<TopNEntry> = heap.into_iter().collect();
+    let mut result: Vec<TopNEntry> = top.heap.into_iter().collect();
     result.sort();
     Ok(result)
+}
+
+/// The top N rows seen so far, over `[range_start, range_end]` (both ends
+/// included).
+struct TopN {
+    // TopNEntry::Ord is "volume DESC" — so smaller volume = "greater" in this Ord.
+    // BinaryHeap<TopNEntry> is a max-heap in TopNEntry::Ord, meaning it pops the
+    // entry with the SMALLEST volume first.  This is exactly what we need: we keep
+    // the N largest-volume entries by evicting the smallest when the heap grows past N.
+    heap: BinaryHeap<TopNEntry>,
+    n: usize,
+    range_start: i64,
+    range_end: i64,
+}
+
+impl TopN {
+    fn in_range(&self, ts: i64) -> bool {
+        ts >= self.range_start && ts <= self.range_end
+    }
+
+    /// Pushes each in-range row, and evicts the smallest entry whenever the
+    /// heap grows past N. The slices are columns of the same rows.
+    fn add_rows(&mut self, ts: &[i64], size: &[u64], trade_id: &[u64]) {
+        for (i, &ts) in ts.iter().enumerate() {
+            if !self.in_range(ts) {
+                continue;
+            }
+            let entry = TopNEntry {
+                trade_id: trade_id[i],
+                ts,
+                volume: size[i],
+            };
+
+            self.heap.push(entry);
+            if self.heap.len() > self.n {
+                self.heap.pop(); // evict the entry with smallest volume
+            }
+        }
+    }
+
+    /// False when no in-range row of a block can enter the top N, so the
+    /// block's ts and trade_id need not be decoded.
+    ///
+    /// Once the heap is full, a row smaller than the heap's smallest volume
+    /// ranks below every entry: `add_rows` would push it and pop it straight
+    /// back out. A row of exactly the smallest volume can still enter (the
+    /// earlier ts wins a tie), so it counts as a possible entry.
+    ///
+    /// `ts` is `None` when every row of the block is in range.
+    fn might_take_a_row(&self, ts: Option<&[i64]>, size: &[u64]) -> bool {
+        if self.heap.len() < self.n {
+            return true;
+        }
+        let smallest = match self.heap.peek() {
+            Some(entry) => entry.volume,
+            None => return true,
+        };
+        match ts {
+            None => size.iter().any(|&s| s >= smallest),
+            Some(ts) => ts
+                .iter()
+                .zip(size)
+                .any(|(&t, &s)| self.in_range(t) && s >= smallest),
+        }
+    }
 }
 
 // ── Reference implementations (used in differential tests) ────────────────────

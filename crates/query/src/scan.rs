@@ -16,7 +16,7 @@ use format::types::SymbolId;
 /// The OHLCV and as-of operators rely on ts-sorted input.  `SortedScan`
 /// wraps this scan with a merge-sort when strict ordering is required
 /// (e.g., when the query range straddles a flush boundary).
-use storage::{ColumnBatch, Engine};
+use storage::{ColumnBatch, Engine, ScanChunk};
 
 /// A lazy iterator over `ColumnBatch`es from the engine.
 pub struct Scan<'e> {
@@ -33,6 +33,29 @@ impl<'e> Scan<'e> {
 
 impl<'e> Iterator for Scan<'e> {
     type Item = Result<ColumnBatch, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|r| r.map_err(Error::Storage))
+    }
+}
+
+/// A lazy iterator over `Engine::scan_blocks`: segment blocks with no
+/// column decoded yet, then the memtable's batches. The kernels behind `Db`
+/// read this so that each decodes only the columns it uses.
+pub struct BlockScan<'e> {
+    inner: Box<dyn Iterator<Item = Result<ScanChunk, storage::Error>> + 'e>,
+}
+
+impl<'e> BlockScan<'e> {
+    pub fn new(engine: &'e Engine, symbol_id: SymbolId, ts_start: i64, ts_end: i64) -> Self {
+        BlockScan {
+            inner: Box::new(engine.scan_blocks(symbol_id, ts_start, ts_end)),
+        }
+    }
+}
+
+impl<'e> Iterator for BlockScan<'e> {
+    type Item = Result<ScanChunk, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|r| r.map_err(Error::Storage))

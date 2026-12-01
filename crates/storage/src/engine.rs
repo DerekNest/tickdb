@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use format::compress::COMPRESS_ZSTD3;
-use format::segment::{ColumnBatch, SegmentWriter};
+use format::segment::{ColumnBatch, RawBlock, SegmentWriter};
 use format::types::{SymbolId, Trade};
 
 use crate::error::Error;
@@ -45,6 +45,24 @@ const SEGMENTS_SUBDIR: &str = "segments";
 
 /// WAL filename within data_dir.
 const WAL_FILENAME: &str = "WAL";
+
+/// One item of `Engine::scan_blocks`.
+#[derive(Debug)]
+pub enum ScanChunk {
+    /// A segment block, checked and decompressed, with no column decoded.
+    Block(RawBlock),
+    /// Memtable rows, already in column form.
+    Batch(ColumnBatch),
+}
+
+impl ScanChunk {
+    pub fn symbol_id(&self) -> SymbolId {
+        match self {
+            ScanChunk::Block(block) => block.symbol_id,
+            ScanChunk::Batch(batch) => batch.symbol_id,
+        }
+    }
+}
 
 pub struct Engine {
     data_dir: PathBuf,
@@ -320,6 +338,37 @@ impl Engine {
         let mem_batch = self.memtable_scan(symbol_id, ts_start, ts_end);
 
         seg_iter.chain(mem_batch.into_iter().map(Ok))
+    }
+
+    /// Like `scan`, but segment blocks come back undecoded, so the caller
+    /// decodes only the columns it needs.
+    ///
+    /// Yields the same blocks in the same order as `scan` (segments in
+    /// order, zone-map pruned), then the memtable's batches last. A block is
+    /// read only when the caller asks for the next item, so one decompressed
+    /// block at a time is in memory, not a whole segment's worth. (The
+    /// memtable rows are copied out up front, as in `scan`.)
+    pub fn scan_blocks(
+        &self,
+        symbol_id: SymbolId,
+        ts_start: i64,
+        ts_end: i64,
+    ) -> impl Iterator<Item = Result<ScanChunk, Error>> + '_ {
+        let seg_blocks = self.open_segments.iter().flat_map(move |seg| {
+            let reader = &seg.reader;
+            reader
+                .blocks_for(symbol_id, ts_start, ts_end)
+                .map(move |meta| {
+                    reader
+                        .read_block(meta)
+                        .map(ScanChunk::Block)
+                        .map_err(Error::Format)
+                })
+        });
+
+        let mem_batches = self.memtable_scan(symbol_id, ts_start, ts_end);
+
+        seg_blocks.chain(mem_batches.into_iter().map(|b| Ok(ScanChunk::Batch(b))))
     }
 
     /// Scans all trades for a symbol from the memtable (snapshot — reads current state).
@@ -604,6 +653,57 @@ mod tests {
         let total: usize = batches.iter().map(|b| b.ts.len()).sum();
         // Dedup by trade_id should collapse the 20 ingested to 10.
         assert_eq!(total, 10);
+    }
+
+    #[test]
+    fn scan_blocks_matches_scan() {
+        // Two segments plus memtable rows. Decoding every chunk of
+        // scan_blocks must give exactly scan's batches, in the same order.
+        let dir = TempDir::new();
+        let mut e = open_engine(&dir);
+        let sym = e.intern_symbol("BLK").unwrap();
+        let other = e.intern_symbol("OTHER").unwrap();
+        let base = 1_700_000_000_000_000_000i64;
+        let trades: Vec<Trade> = (0..700)
+            .map(|i| make_trade(sym, base + i * 100_000, i as u64))
+            .collect();
+        let others: Vec<Trade> = (0..50)
+            .map(|i| make_trade(other, base + i * 1_000_000, i as u64))
+            .collect();
+        e.ingest(&others).unwrap();
+        e.ingest(&trades[..300]).unwrap();
+        e.flush().unwrap();
+        e.ingest(&trades[300..600]).unwrap();
+        e.flush().unwrap();
+        e.ingest(&trades[600..]).unwrap();
+
+        let ranges = [
+            (i64::MIN, i64::MAX),
+            (trades[150].ts, trades[450].ts),
+            (trades[650].ts, i64::MAX),
+            (0, 1),
+        ];
+        for (start, end) in ranges {
+            let expected: Vec<ColumnBatch> =
+                e.scan(sym, start, end).collect::<Result<_, _>>().unwrap();
+            let got: Vec<ColumnBatch> = e
+                .scan_blocks(sym, start, end)
+                .map(|chunk| match chunk.unwrap() {
+                    ScanChunk::Block(block) => block.decode_all().unwrap(),
+                    ScanChunk::Batch(batch) => batch,
+                })
+                .collect();
+            assert_eq!(got.len(), expected.len());
+            for (g, x) in got.iter().zip(&expected) {
+                assert_eq!(g.symbol_id, x.symbol_id);
+                assert_eq!(g.ts, x.ts);
+                assert_eq!(g.price_mantissa, x.price_mantissa);
+                assert_eq!(g.exponent, x.exponent);
+                assert_eq!(g.size, x.size);
+                assert_eq!(g.side, x.side);
+                assert_eq!(g.trade_id, x.trade_id);
+            }
+        }
     }
 
     #[test]

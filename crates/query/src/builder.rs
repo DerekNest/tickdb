@@ -16,10 +16,10 @@
 use format::types::SymbolId;
 use storage::Engine;
 
-use crate::agg::{ohlcv, top_n_by_volume, vwap, Bar, TopNEntry};
+use crate::agg::{ohlcv_chunks, top_n_by_volume_chunks, vwap_chunks, Bar, TopNEntry};
 use crate::asof::{asof_join, AsOfRow, FlatTrade};
 use crate::error::Error;
-use crate::scan::{collect_all, Scan};
+use crate::scan::{collect_all, BlockScan};
 
 // ── Interval ──────────────────────────────────────────────────────────────────
 
@@ -102,15 +102,15 @@ impl<'e> RangeBuilder<'e> {
     /// Computes VWAP over the full range.
     pub fn vwap(self) -> Result<Option<f64>, Error> {
         let symbol_id = self.resolve_symbol()?;
-        let batches = Scan::new(self.engine, symbol_id, self.ts_start, self.ts_end);
-        vwap(batches, symbol_id, self.ts_start, self.ts_end)
+        let chunks = BlockScan::new(self.engine, symbol_id, self.ts_start, self.ts_end);
+        vwap_chunks(chunks, symbol_id, self.ts_start, self.ts_end)
     }
 
     /// Returns the top N trades by volume.
     pub fn top_n(self, n: usize) -> Result<Vec<TopNEntry>, Error> {
         let symbol_id = self.resolve_symbol()?;
-        let batches = Scan::new(self.engine, symbol_id, self.ts_start, self.ts_end);
-        top_n_by_volume(batches, symbol_id, self.ts_start, self.ts_end, n)
+        let chunks = BlockScan::new(self.engine, symbol_id, self.ts_start, self.ts_end);
+        top_n_by_volume_chunks(chunks, symbol_id, self.ts_start, self.ts_end, n)
     }
 
     /// Collects all trades as a flat sorted vec of `FlatTrade`.
@@ -140,14 +140,14 @@ impl<'e> BarsBuilder<'e> {
     /// Executes the OHLCV resample and returns the bars.
     pub fn collect(self) -> Result<Vec<Bar>, Error> {
         let symbol_id = self.range.resolve_symbol()?;
-        let batches = Scan::new(
+        let chunks = BlockScan::new(
             self.range.engine,
             symbol_id,
             self.range.ts_start,
             self.range.ts_end,
         );
-        ohlcv(
-            batches,
+        ohlcv_chunks(
+            chunks,
             symbol_id,
             self.range.ts_start,
             self.range.ts_end,

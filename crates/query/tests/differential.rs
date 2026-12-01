@@ -16,10 +16,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 
 use format::dz::Decimal64;
+use format::segment::BLOCK_ROWS;
 use format::types::{Side, SymbolId, Trade};
-use query::agg::{ohlcv_ref, top_n_ref, vwap_ref};
+use query::agg::{ohlcv, ohlcv_ref, top_n_ref, vwap, vwap_ref, Bar};
 use query::asof::{asof_join, asof_join_ref, FlatTrade};
 use query::builder::{Db, Interval};
+use query::scan::Scan;
 use storage::{Engine, FsyncPolicy};
 
 static DIR_CTR: AtomicU64 = AtomicU64::new(0);
@@ -52,6 +54,20 @@ fn gen_trades(
     base_ts: i64,
     step: i64,
 ) -> Vec<Trade> {
+    gen_trades_max_size(rng, symbol_id, n, base_ts, step, 1000)
+}
+
+/// Same as `gen_trades`, with sizes drawn from `1..=max_size`. A small
+/// `max_size` makes many trades share a size, which exercises top-N ties.
+/// Timestamps strictly increase, so every trade has its own timestamp.
+fn gen_trades_max_size(
+    rng: &mut SmallRng,
+    symbol_id: SymbolId,
+    n: usize,
+    base_ts: i64,
+    step: i64,
+    max_size: u64,
+) -> Vec<Trade> {
     let mut trades = Vec::with_capacity(n);
     let mut ts = base_ts;
     for i in 0..n {
@@ -63,7 +79,7 @@ fn gen_trades(
                 mantissa: 5_000_000 + rng.gen_range(-50i64..=50),
                 exponent: -2,
             },
-            size: rng.gen_range(1u64..=1000),
+            size: rng.gen_range(1u64..=max_size),
             side: if rng.gen_bool(0.5) {
                 Side::Buy
             } else {
@@ -123,46 +139,44 @@ fn diff_ohlcv(seed: u64, n_trades: usize, interval_ns: i64) {
         .collect();
     let ref_bars = ohlcv_ref(&ref_input, range_start, range_end, interval_ns);
 
-    assert_eq!(
-        fast_bars.len(),
-        ref_bars.len(),
-        "seed={seed} n={n_trades}: bar count mismatch"
-    );
+    assert_bars_match(&fast_bars, &ref_bars, &format!("seed={seed} n={n_trades}"));
+}
+
+/// Asserts that `fast` bars equal the reference bars (prices within EPSILON).
+fn assert_bars_match(fast_bars: &[Bar], ref_bars: &[Bar], ctx: &str) {
+    assert_eq!(fast_bars.len(), ref_bars.len(), "{ctx}: bar count mismatch");
 
     for (i, (f, r)) in fast_bars.iter().zip(ref_bars.iter()).enumerate() {
-        assert_eq!(f.ts, r.ts, "seed={seed} bar[{i}] ts mismatch");
+        assert_eq!(f.ts, r.ts, "{ctx} bar[{i}] ts mismatch");
         assert!(
             approx_eq(f.open, r.open),
-            "seed={seed} bar[{i}] open  {:.4} ≠ {:.4}",
+            "{ctx} bar[{i}] open  {:.4} ≠ {:.4}",
             f.open,
             r.open
         );
         assert!(
             approx_eq(f.high, r.high),
-            "seed={seed} bar[{i}] high  {:.4} ≠ {:.4}",
+            "{ctx} bar[{i}] high  {:.4} ≠ {:.4}",
             f.high,
             r.high
         );
         assert!(
             approx_eq(f.low, r.low),
-            "seed={seed} bar[{i}] low   {:.4} ≠ {:.4}",
+            "{ctx} bar[{i}] low   {:.4} ≠ {:.4}",
             f.low,
             r.low
         );
         assert!(
             approx_eq(f.close, r.close),
-            "seed={seed} bar[{i}] close {:.4} ≠ {:.4}",
+            "{ctx} bar[{i}] close {:.4} ≠ {:.4}",
             f.close,
             r.close
         );
-        assert_eq!(f.volume, r.volume, "seed={seed} bar[{i}] volume");
-        assert_eq!(
-            f.trade_count, r.trade_count,
-            "seed={seed} bar[{i}] trade_count"
-        );
+        assert_eq!(f.volume, r.volume, "{ctx} bar[{i}] volume");
+        assert_eq!(f.trade_count, r.trade_count, "{ctx} bar[{i}] trade_count");
         assert!(
             approx_eq(f.vwap(), r.vwap()),
-            "seed={seed} bar[{i}] vwap {:.4} ≠ {:.4}",
+            "{ctx} bar[{i}] vwap {:.4} ≠ {:.4}",
             f.vwap(),
             r.vwap()
         );
@@ -489,4 +503,297 @@ fn ohlcv_sparse_data_over_huge_interval_span() {
         total_trade_count, 20,
         "every trade must be accounted for exactly once"
     );
+}
+
+// ── Segment-path differential tests ───────────────────────────────────────────
+//
+// Every test above ingests into the memtable and never flushes, so none of
+// them reads a segment block. The tests below flush 150,000 rows (more than
+// two 65,536-row blocks), so the queries decompress and decode real blocks.
+// Each kernel is checked against its naive reference on ranges whose ends
+// fall strictly inside a block, exactly on a block's first or last
+// timestamp, across block boundaries, and outside all data. VWAP and OHLCV
+// are also checked for exact (bit-for-bit) equality with the full-decode
+// path (`Engine::scan` + the batch kernels), so a change in summation order
+// would show up. Top-N needs no such check: with every ts unique, its
+// reference answer is fully determined and compared exactly.
+//
+// Each kernel and layout is its own test so they run in parallel.
+
+const SEG_SYMBOL: &str = "SEG";
+const SEG_ROWS: usize = 150_000;
+const SEG_INTERVAL_NS: i64 = 60_000_000_000; // 1-minute bars
+
+/// How a fixture splits its trades between segment files and the memtable.
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    /// All rows flushed into one segment (three blocks).
+    OneSegment,
+    /// Rows 0..70,000 in segment 1 (two blocks), 70,000..120,000 in
+    /// segment 2 (one block), and the rest still in the memtable.
+    TwoSegmentsAndMemtable,
+    /// Late data: rows 75,000.. flushed first (segment 1), rows 0..75,000
+    /// flushed second (segment 2), so the scan meets newer trades before
+    /// older ones.
+    OutOfOrderSegments,
+}
+
+struct SegFixture {
+    _dir: TempDir,
+    engine: Engine,
+    /// The SEG symbol's trades, sorted by ts, every ts unique.
+    trades: Vec<Trade>,
+    /// `(first_ts, last_ts)` of every segment block of SEG and of the
+    /// memtable part (if any), sorted by ts.
+    pieces: Vec<(i64, i64)>,
+    /// Reference inputs: `(ts, price, size)` and `(ts, size, trade_id)`.
+    price_rows: Vec<(i64, f64, u64)>,
+    size_rows: Vec<(i64, u64, u64)>,
+}
+
+fn seg_fixture(layout: Layout, max_size: u64, seed: u64) -> SegFixture {
+    let dir = TempDir::new();
+    let mut engine = open_engine(&dir);
+    // Interned before and after SEG, so SEG's blocks sit between other
+    // symbols' blocks in the first segment and the scan must skip both.
+    let before = engine.intern_symbol("BEFORE").unwrap();
+    let sym = engine.intern_symbol(SEG_SYMBOL).unwrap();
+    let after = engine.intern_symbol("AFTER").unwrap();
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let base_ts = 1_705_276_800_000_000_000i64;
+    let mut trades = gen_trades_max_size(&mut rng, sym, SEG_ROWS, base_ts, 100_000, max_size);
+    // A few very large trades, so top-N has blocks with and without a
+    // winner: 14 trades of 5x the max size in the first block (more than
+    // top 10), one of 6x near the end (a later block that does hold the
+    // winner), and none in rows 65,536..131,071.
+    for i in (0..BLOCK_ROWS).step_by(5_000) {
+        trades[i].size = 5 * max_size;
+    }
+    trades[140_000].size = 6 * max_size;
+
+    let before_trades = gen_trades(&mut rng, before, 3_000, base_ts, 5_000_000);
+    let after_trades = gen_trades(&mut rng, after, 3_000, base_ts, 5_000_000);
+    engine.ingest(&before_trades).unwrap();
+    engine.ingest(&after_trades).unwrap();
+
+    // Rows `start..end` of each pair are flushed into their own segment, in
+    // this order; rows after the last flushed one stay in the memtable.
+    let flushed: &[(usize, usize)] = match layout {
+        Layout::OneSegment => &[(0, SEG_ROWS)],
+        Layout::TwoSegmentsAndMemtable => &[(0, 70_000), (70_000, 120_000)],
+        Layout::OutOfOrderSegments => &[(75_000, SEG_ROWS), (0, 75_000)],
+    };
+    let mut pieces = Vec::new();
+    let mut flushed_end = 0;
+    for &(start, end) in flushed {
+        flushed_end = flushed_end.max(end);
+        let piece = &trades[start..end];
+        engine.ingest(piece).unwrap();
+        engine.flush().unwrap();
+        // Flush keeps the (ts, trade_id) order and cuts it into blocks of
+        // BLOCK_ROWS rows, so the blocks are these chunks.
+        for block in piece.chunks(BLOCK_ROWS) {
+            pieces.push((block[0].ts, block[block.len() - 1].ts));
+        }
+    }
+    if flushed_end < SEG_ROWS {
+        let rest = &trades[flushed_end..];
+        engine.ingest(rest).unwrap();
+        pieces.push((rest[0].ts, rest[rest.len() - 1].ts));
+    }
+    pieces.sort();
+
+    let price_rows = trades
+        .iter()
+        .map(|t| (t.ts, t.price.mantissa as f64 * 0.01, t.size))
+        .collect();
+    let size_rows = trades.iter().map(|t| (t.ts, t.size, t.trade_id)).collect();
+    SegFixture {
+        _dir: dir,
+        engine,
+        trades,
+        pieces,
+        price_rows,
+        size_rows,
+    }
+}
+
+/// The query ranges (inclusive `[start, end]` as passed to `.range()`).
+fn seg_ranges(f: &SegFixture) -> Vec<(i64, i64)> {
+    let ts = |i: usize| f.trades[i].ts;
+    let first = ts(0);
+    let last = ts(SEG_ROWS - 1);
+
+    let mut ranges = vec![
+        (i64::MIN, i64::MAX),
+        // Starts on the first row and ends on the last row of the data.
+        (first, last),
+        // Outside all data.
+        (i64::MIN, first - 1),
+        (last + 1, i64::MAX),
+        (0, 1_000),
+        // Both ends strictly inside different blocks.
+        (ts(30_000) + 1, ts(100_000) - 1),
+        (ts(1_000), ts(140_000)),
+        // Whole blocks before, and whole blocks after, a block's edge.
+        (i64::MIN, f.pieces[1].0),
+        (f.pieces[1].1, i64::MAX),
+        (f.pieces[1].0, i64::MAX),
+    ];
+
+    // Inside one block but between two trades: the block's zone map overlaps
+    // the range, yet no row matches.
+    let gap = (40_000..SEG_ROWS - 1)
+        .find(|&i| ts(i + 1) - ts(i) >= 3)
+        .expect("some gap of at least 3 ns");
+    ranges.push((ts(gap) + 1, ts(gap + 1) - 1));
+
+    for &(p_first, p_last) in &f.pieces {
+        ranges.push((p_first, p_last)); // exactly one block
+        ranges.push((p_first, p_first)); // its first row only
+        ranges.push((p_last, p_last)); // its last row only
+        ranges.push((p_first + 1, p_last - 1)); // ends strictly inside it
+    }
+    for pair in f.pieces.windows(2) {
+        // Last row of one block and first row of the next.
+        ranges.push((pair[0].1, pair[1].0));
+        // Strictly between two blocks (no rows), when the gap allows it.
+        if pair[1].0 - pair[0].1 >= 2 {
+            ranges.push((pair[0].1 + 1, pair[1].0 - 1));
+        }
+    }
+    ranges
+}
+
+fn seg_symbol_id(f: &SegFixture) -> SymbolId {
+    f.engine.intern_symbol_ro(SEG_SYMBOL).unwrap()
+}
+
+/// VWAP is inclusive on both ends.
+fn check_seg_vwap(f: &SegFixture) {
+    let sym = seg_symbol_id(f);
+    for (ts_start, ts_end) in seg_ranges(f) {
+        let ctx = format!("range [{ts_start}, {ts_end}]");
+        let fast = Db::new(&f.engine)
+            .scan(SEG_SYMBOL)
+            .range(ts_start, ts_end)
+            .vwap()
+            .unwrap();
+        match (fast, vwap_ref(&f.price_rows, ts_start, ts_end)) {
+            (Some(a), Some(b)) => assert!(approx_eq(a, b), "{ctx} vwap {a} ≠ {b}"),
+            (None, None) => {}
+            (a, b) => panic!("{ctx} vwap mismatch: {a:?} vs {b:?}"),
+        }
+        let full_decode = vwap(
+            Scan::new(&f.engine, sym, ts_start, ts_end),
+            sym,
+            ts_start,
+            ts_end,
+        )
+        .unwrap();
+        assert_eq!(fast, full_decode, "{ctx} vwap differs from full decode");
+    }
+}
+
+/// Top-N is inclusive on both ends; ties on volume go to the earlier ts.
+fn check_seg_top_n(f: &SegFixture) {
+    for (ts_start, ts_end) in seg_ranges(f) {
+        let ctx = format!("range [{ts_start}, {ts_end}]");
+        let expected = top_n_ref(&f.size_rows, ts_start, ts_end, 100);
+        for n in [0usize, 1, 10, 100] {
+            let fast = Db::new(&f.engine)
+                .scan(SEG_SYMBOL)
+                .range(ts_start, ts_end)
+                .top_n(n)
+                .unwrap();
+            assert_eq!(fast, &expected[..n.min(expected.len())], "{ctx} top_n({n})");
+        }
+    }
+}
+
+/// OHLCV excludes rows with ts >= the range end.
+fn check_seg_ohlcv(f: &SegFixture) {
+    let sym = seg_symbol_id(f);
+    for (ts_start, ts_end) in seg_ranges(f) {
+        let ctx = format!("range [{ts_start}, {ts_end}]");
+        let fast = Db::new(&f.engine)
+            .scan(SEG_SYMBOL)
+            .range(ts_start, ts_end)
+            .bars(Interval::Custom(SEG_INTERVAL_NS))
+            .collect()
+            .unwrap();
+        let slow = ohlcv_ref(&f.price_rows, ts_start, ts_end, SEG_INTERVAL_NS);
+        assert_bars_match(&fast, &slow, &ctx);
+        let full_decode = ohlcv(
+            Scan::new(&f.engine, sym, ts_start, ts_end),
+            sym,
+            ts_start,
+            ts_end,
+            SEG_INTERVAL_NS,
+        )
+        .unwrap();
+        assert_eq!(fast, full_decode, "{ctx} ohlcv differs from full decode");
+    }
+}
+
+#[test]
+fn segment_vwap_one_segment() {
+    let f = seg_fixture(Layout::OneSegment, 1000, 11);
+    assert_eq!(f.pieces.len(), 3, "150,000 rows should make three blocks");
+    check_seg_vwap(&f);
+}
+
+#[test]
+fn segment_vwap_segments_and_memtable() {
+    let f = seg_fixture(Layout::TwoSegmentsAndMemtable, 1000, 12);
+    assert_eq!(f.pieces.len(), 4, "three blocks plus the memtable part");
+    check_seg_vwap(&f);
+}
+
+#[test]
+fn segment_top_n_one_segment() {
+    let f = seg_fixture(Layout::OneSegment, 1000, 11);
+    check_seg_top_n(&f);
+}
+
+#[test]
+fn segment_top_n_segments_and_memtable() {
+    let f = seg_fixture(Layout::TwoSegmentsAndMemtable, 1000, 12);
+    check_seg_top_n(&f);
+}
+
+#[test]
+fn segment_top_n_heavy_ties() {
+    // Sizes 1..=3 (plus the large trades): tens of thousands of trades tie
+    // on size, and the order among them is decided by ts alone.
+    let f = seg_fixture(Layout::TwoSegmentsAndMemtable, 3, 13);
+    check_seg_top_n(&f);
+}
+
+#[test]
+fn segment_top_n_out_of_order_segments() {
+    // Sizes 1..=3, and the older trades are read after the newer ones. A
+    // block can then hold a row whose size only equals the smallest volume
+    // in the top N, yet enters it because its ts is earlier.
+    let f = seg_fixture(Layout::OutOfOrderSegments, 3, 14);
+    check_seg_top_n(&f);
+}
+
+#[test]
+fn segment_vwap_out_of_order_segments() {
+    let f = seg_fixture(Layout::OutOfOrderSegments, 1000, 14);
+    check_seg_vwap(&f);
+}
+
+#[test]
+fn segment_ohlcv_one_segment() {
+    let f = seg_fixture(Layout::OneSegment, 1000, 11);
+    check_seg_ohlcv(&f);
+}
+
+#[test]
+fn segment_ohlcv_segments_and_memtable() {
+    let f = seg_fixture(Layout::TwoSegmentsAndMemtable, 1000, 12);
+    check_seg_ohlcv(&f);
 }

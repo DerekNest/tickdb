@@ -23,6 +23,7 @@
 /// with no seeks through unrelated symbol data.
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::ops::Range;
 
 use crc32fast::Hasher as Crc32Hasher;
 
@@ -432,6 +433,19 @@ impl SegmentReader {
         ts_start: i64,
         ts_end: i64,
     ) -> impl Iterator<Item = Result<ColumnBatch, Error>> + '_ {
+        self.blocks_for(symbol_id, ts_start, ts_end)
+            .map(move |meta| self.decode_block(meta))
+    }
+
+    /// Lists the blocks a `scan` with the same arguments would visit, in the
+    /// same order, without reading them: the blocks of `symbol_id` whose
+    /// zone map `[min_ts, max_ts]` overlaps `[ts_start, ts_end]` (inclusive).
+    pub fn blocks_for(
+        &self,
+        symbol_id: SymbolId,
+        ts_start: i64,
+        ts_end: i64,
+    ) -> impl Iterator<Item = &BlockMeta> + '_ {
         // Binary search to the first block for this symbol with max_ts ≥ ts_start.
         // Blocks are sorted (symbol_id ASC, min_ts ASC) as written by add_trades.
         let first = self.block_index.partition_point(|m| {
@@ -441,10 +455,18 @@ impl SegmentReader {
         self.block_index[first..]
             .iter()
             .take_while(move |m| m.symbol_id == symbol_id && m.min_ts <= ts_end)
-            .map(move |meta| self.decode_block(meta))
     }
 
+    /// Reads one block and decodes all five columns.
     fn decode_block(&self, meta: &BlockMeta) -> Result<ColumnBatch, Error> {
+        self.read_block(meta)?.decode_all()
+    }
+
+    /// Reads one block up to, but not including, column decoding: checks
+    /// its bounds and CRC, decompresses it, and finds the five column
+    /// sections. Each column is then decoded only if a `RawBlock::decode_*`
+    /// method asks for it.
+    pub fn read_block(&self, meta: &BlockMeta) -> Result<RawBlock, Error> {
         let start = meta.file_offset as usize;
         let end = start + meta.byte_len as usize;
 
@@ -470,41 +492,118 @@ impl SegmentReader {
 
         // ── Decompress ───────────────────────────────────────────────────────
         let compression_flag = (meta.encoding_flags & 0x03) as u8;
-        let mut domain_body = Vec::new();
-        compress::decompress(compressed, compression_flag, &mut domain_body)?;
+        let mut body = Vec::new();
+        compress::decompress(compressed, compression_flag, &mut body)?;
 
-        // ── Parse column length-prefixes and decode ──────────────────────────
-        let n = meta.row_count as usize;
+        // ── Find the length-prefixed column sections ─────────────────────────
         let mut pos = 0usize;
+        let ts = read_column_range(&body, &mut pos)?;
+        let price = read_column_range(&body, &mut pos)?;
+        let size = read_column_range(&body, &mut pos)?;
+        let side = read_column_range(&body, &mut pos)?;
+        let trade_id = read_column_range(&body, &mut pos)?;
 
-        let ts_bytes = read_column_bytes(&domain_body, &mut pos)?;
-        let price_bytes = read_column_bytes(&domain_body, &mut pos)?;
-        let size_bytes = read_column_bytes(&domain_body, &mut pos)?;
-        let side_bytes = read_column_bytes(&domain_body, &mut pos)?;
-        let trade_id_bytes = read_column_bytes(&domain_body, &mut pos)?;
-
-        let ts = dod::decode(ts_bytes, n)?;
-        let prices = dz::decode(price_bytes, n)?;
-        let size = size_col::decode(size_bytes, n)?;
-        let side_raw = rle::decode(side_bytes, n)?;
-        let trade_id = size_col::decode(trade_id_bytes, n)?;
-
-        // Extract common exponent from the decoded price header.
+        // Common exponent from the price section's header (byte 1).
+        //
+        // Note: on dz's f64-XOR fallback path that byte is 0, while
+        // `dz::decode` returns mantissas at exponent -8. This is how the
+        // reader has always behaved; it is kept as is here.
+        let price_bytes = &body[price.clone()];
         let exponent = if price_bytes.len() >= 2 {
             price_bytes[1] as i8
         } else {
             0
         };
-        let price_mantissa: Vec<i64> = prices.iter().map(|p| p.mantissa).collect();
 
-        Ok(ColumnBatch {
+        Ok(RawBlock {
             symbol_id: meta.symbol_id,
-            ts,
-            price_mantissa,
+            row_count: meta.row_count,
+            min_ts: meta.min_ts,
+            max_ts: meta.max_ts,
             exponent,
+            body,
+            ts,
+            price,
             size,
-            side: side_raw,
+            side,
             trade_id,
+        })
+    }
+}
+
+// ── Raw block (decompressed, columns not yet decoded) ─────────────────────────
+
+/// One block after its CRC check and decompression, with its five column
+/// sections located but not decoded.
+///
+/// Decoding all five columns takes about twice as long as decompressing the
+/// block, and most queries read only some of the columns, so each column is
+/// decoded only when its `decode_*` method is called. A query cannot read a column
+/// it did not decode: the columns exist only as the `Vec`s those methods
+/// return.
+#[derive(Debug, Clone)]
+pub struct RawBlock {
+    pub symbol_id: SymbolId,
+    pub row_count: u32,
+    /// From the block's zone map: the smallest and largest ts of any row.
+    pub min_ts: i64,
+    pub max_ts: i64,
+    /// Common price exponent, as `ColumnBatch::exponent`.
+    pub exponent: i8,
+    /// The decompressed block body.
+    body: Vec<u8>,
+    /// Where each column's encoded bytes sit in `body`.
+    ts: Range<usize>,
+    price: Range<usize>,
+    size: Range<usize>,
+    side: Range<usize>,
+    trade_id: Range<usize>,
+}
+
+impl RawBlock {
+    /// True when the zone map shows every row's ts is in `[ts_start, ts_end]`
+    /// (both ends included), so no row needs a ts check for that range.
+    pub fn all_rows_within(&self, ts_start: i64, ts_end: i64) -> bool {
+        ts_start <= self.min_ts && self.max_ts <= ts_end
+    }
+
+    fn rows(&self) -> usize {
+        self.row_count as usize
+    }
+
+    pub fn decode_ts(&self) -> Result<Vec<i64>, Error> {
+        dod::decode(&self.body[self.ts.clone()], self.rows())
+    }
+
+    /// Price mantissas; the price of row `i` is `mantissa[i] * 10^exponent`.
+    pub fn decode_price_mantissa(&self) -> Result<Vec<i64>, Error> {
+        let prices = dz::decode(&self.body[self.price.clone()], self.rows())?;
+        Ok(prices.iter().map(|p| p.mantissa).collect())
+    }
+
+    pub fn decode_size(&self) -> Result<Vec<u64>, Error> {
+        size_col::decode(&self.body[self.size.clone()], self.rows())
+    }
+
+    pub fn decode_side(&self) -> Result<Vec<u8>, Error> {
+        rle::decode(&self.body[self.side.clone()], self.rows())
+    }
+
+    pub fn decode_trade_id(&self) -> Result<Vec<u64>, Error> {
+        size_col::decode(&self.body[self.trade_id.clone()], self.rows())
+    }
+
+    /// Decodes all five columns, in the order the reader always has (ts,
+    /// price, size, side, trade_id), so a bad block reports the same error.
+    pub fn decode_all(&self) -> Result<ColumnBatch, Error> {
+        Ok(ColumnBatch {
+            symbol_id: self.symbol_id,
+            ts: self.decode_ts()?,
+            price_mantissa: self.decode_price_mantissa()?,
+            exponent: self.exponent,
+            size: self.decode_size()?,
+            side: self.decode_side()?,
+            trade_id: self.decode_trade_id()?,
         })
     }
 }
@@ -594,17 +693,18 @@ fn read_u16(src: &[u8], pos: &mut usize) -> Result<u16, Error> {
     Ok(v)
 }
 
-/// Reads a length-prefixed column blob (u32 length + bytes).
-fn read_column_bytes<'a>(src: &'a [u8], pos: &mut usize) -> Result<&'a [u8], Error> {
+/// Reads a length-prefixed column blob (u32 length + bytes) and returns
+/// where its bytes are in `src`.
+fn read_column_range(src: &[u8], pos: &mut usize) -> Result<Range<usize>, Error> {
     let len = read_u32(src, pos)? as usize;
     if *pos + len > src.len() {
         return Err(Error::Truncated {
             expected: *pos + len - src.len(),
         });
     }
-    let slice = &src[*pos..*pos + len];
+    let range = *pos..*pos + len;
     *pos += len;
-    Ok(slice)
+    Ok(range)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -833,6 +933,215 @@ mod tests {
         let reader = SegmentReader::open(bytes).unwrap();
         assert!(reader.block_index.is_empty());
         assert!(reader.symbol_dict.is_empty());
+    }
+
+    // ── read_block / RawBlock ────────────────────────────────────────────────
+
+    /// The reader's block decode as it was before `read_block` existed, kept
+    /// as the reference that `read_block(..).decode_all()` must match.
+    fn old_decode_block(reader: &SegmentReader, meta: &BlockMeta) -> Result<ColumnBatch, Error> {
+        let start = meta.file_offset as usize;
+        let end = start + meta.byte_len as usize;
+        if end > reader.data.len() {
+            return Err(Error::Truncated {
+                expected: end - reader.data.len(),
+            });
+        }
+        let compressed = &reader.data[start..end];
+        let mut h = Crc32Hasher::new();
+        h.update(compressed);
+        let computed = h.finalize();
+        if computed != meta.crc32c {
+            return Err(Error::Crc32Mismatch {
+                stored: meta.crc32c,
+                computed,
+            });
+        }
+        let compression_flag = (meta.encoding_flags & 0x03) as u8;
+        let mut domain_body = Vec::new();
+        compress::decompress(compressed, compression_flag, &mut domain_body)?;
+
+        let n = meta.row_count as usize;
+        let mut pos = 0usize;
+        let ts_bytes = &domain_body[read_column_range(&domain_body, &mut pos)?];
+        let price_bytes = &domain_body[read_column_range(&domain_body, &mut pos)?];
+        let size_bytes = &domain_body[read_column_range(&domain_body, &mut pos)?];
+        let side_bytes = &domain_body[read_column_range(&domain_body, &mut pos)?];
+        let trade_id_bytes = &domain_body[read_column_range(&domain_body, &mut pos)?];
+
+        let ts = dod::decode(ts_bytes, n)?;
+        let prices = dz::decode(price_bytes, n)?;
+        let size = size_col::decode(size_bytes, n)?;
+        let side_raw = rle::decode(side_bytes, n)?;
+        let trade_id = size_col::decode(trade_id_bytes, n)?;
+        let exponent = if price_bytes.len() >= 2 {
+            price_bytes[1] as i8
+        } else {
+            0
+        };
+        let price_mantissa: Vec<i64> = prices.iter().map(|p| p.mantissa).collect();
+
+        Ok(ColumnBatch {
+            symbol_id: meta.symbol_id,
+            ts,
+            price_mantissa,
+            exponent,
+            size,
+            side: side_raw,
+            trade_id,
+        })
+    }
+
+    fn assert_same_batch(a: &ColumnBatch, b: &ColumnBatch) {
+        assert_eq!(a.symbol_id, b.symbol_id);
+        assert_eq!(a.ts, b.ts);
+        assert_eq!(a.price_mantissa, b.price_mantissa);
+        assert_eq!(a.exponent, b.exponent);
+        assert_eq!(a.size, b.size);
+        assert_eq!(a.side, b.side);
+        assert_eq!(a.trade_id, b.trade_id);
+    }
+
+    /// Trades with every column varying, ts strictly increasing.
+    fn varied_trades(symbol: SymbolId, n: usize) -> Vec<Trade> {
+        (0..n)
+            .map(|i| Trade {
+                symbol,
+                ts: 1_000_000 + i as i64 * 1_000 + i as i64 % 7,
+                price: Decimal64 {
+                    mantissa: 5_000_000 + (i as i64 * 31 % 97) - 48,
+                    exponent: -2,
+                },
+                size: (i as u64 * 7_919) % 5_000 + 1,
+                side: if i % 3 == 0 { Side::Sell } else { Side::Buy },
+                trade_id: 10_000 + i as u64 * 3,
+            })
+            .collect()
+    }
+
+    /// Two symbols, the first spanning two blocks.
+    fn varied_segment(compression: u8) -> SegmentReader {
+        let mut writer = SegmentWriter::new(0, compression);
+        writer
+            .add_trades(1, &varied_trades(1, BLOCK_ROWS + 500))
+            .unwrap();
+        writer.add_trades(2, &varied_trades(2, 300)).unwrap();
+        let bytes = writer.finish(&make_dict(&[(1, "A"), (2, "B")])).unwrap();
+        SegmentReader::open(bytes).unwrap()
+    }
+
+    #[test]
+    fn read_block_decode_all_matches_old_decode() {
+        for compression in [COMPRESS_NONE, COMPRESS_ZSTD3] {
+            let reader = varied_segment(compression);
+            assert_eq!(reader.block_index.len(), 3);
+            for meta in &reader.block_index {
+                let old = old_decode_block(&reader, meta).unwrap();
+                let new = reader.read_block(meta).unwrap().decode_all().unwrap();
+                assert_same_batch(&old, &new);
+            }
+        }
+    }
+
+    #[test]
+    fn each_decode_matches_its_column() {
+        let reader = varied_segment(COMPRESS_ZSTD3);
+        for meta in &reader.block_index {
+            let batch = old_decode_block(&reader, meta).unwrap();
+            let raw = reader.read_block(meta).unwrap();
+            assert_eq!(raw.symbol_id, meta.symbol_id);
+            assert_eq!(raw.row_count, meta.row_count);
+            assert_eq!(raw.min_ts, meta.min_ts);
+            assert_eq!(raw.max_ts, meta.max_ts);
+            assert_eq!(raw.exponent, batch.exponent);
+            assert_eq!(raw.decode_ts().unwrap(), batch.ts);
+            assert_eq!(raw.decode_price_mantissa().unwrap(), batch.price_mantissa);
+            assert_eq!(raw.decode_size().unwrap(), batch.size);
+            assert_eq!(raw.decode_side().unwrap(), batch.side);
+            assert_eq!(raw.decode_trade_id().unwrap(), batch.trade_id);
+        }
+    }
+
+    #[test]
+    fn fallback_price_path_keeps_old_exponent() {
+        // Rescaling i64::MAX / 2 from exponent 0 to -5 overflows, so dz
+        // falls back to its f64-XOR path. The reader has always reported
+        // exponent 0 for such a block (the header byte), while the decoded
+        // mantissas are at exponent -8. read_block must not change that.
+        let trades = vec![
+            Trade {
+                symbol: 1,
+                ts: 1,
+                price: Decimal64 {
+                    mantissa: i64::MAX / 2,
+                    exponent: 0,
+                },
+                size: 1,
+                side: Side::Buy,
+                trade_id: 1,
+            },
+            Trade {
+                symbol: 1,
+                ts: 2,
+                price: Decimal64 {
+                    mantissa: 12_345,
+                    exponent: -5,
+                },
+                size: 2,
+                side: Side::Sell,
+                trade_id: 2,
+            },
+        ];
+        let mut writer = SegmentWriter::new(0, COMPRESS_NONE);
+        writer.add_trades(1, &trades).unwrap();
+        let reader = SegmentReader::open(writer.finish(&make_dict(&[(1, "F")])).unwrap()).unwrap();
+        let meta = &reader.block_index[0];
+
+        let old = old_decode_block(&reader, meta).unwrap();
+        let new = reader.read_block(meta).unwrap().decode_all().unwrap();
+        assert_same_batch(&old, &new);
+        assert_eq!(new.exponent, 0);
+        // 0.12345 at exponent -8.
+        assert_eq!(new.price_mantissa[1], 12_345_000);
+    }
+
+    #[test]
+    fn blocks_for_prunes_by_zone_map() {
+        let reader = varied_segment(COMPRESS_NONE);
+        let second = &reader.block_index[1];
+        assert_eq!(second.symbol_id, 1);
+
+        // A range inside symbol 1's second block visits only that block.
+        let hits: Vec<&BlockMeta> = reader
+            .blocks_for(1, second.min_ts + 1, second.max_ts - 1)
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_offset, second.file_offset);
+
+        // The full range visits both of symbol 1's blocks, never symbol 2's.
+        assert_eq!(reader.blocks_for(1, i64::MIN, i64::MAX).count(), 2);
+        assert_eq!(reader.blocks_for(2, i64::MIN, i64::MAX).count(), 1);
+        // Past the end of the data, or an unknown symbol: nothing.
+        assert_eq!(reader.blocks_for(1, second.max_ts + 1, i64::MAX).count(), 0);
+        assert_eq!(reader.blocks_for(3, i64::MIN, i64::MAX).count(), 0);
+    }
+
+    #[test]
+    fn read_block_detects_corrupt_crc() {
+        let trades: Vec<Trade> = (0..10)
+            .map(|i| make_trade(1, i * 1000, 100, 1, i as u64))
+            .collect();
+        let mut writer = SegmentWriter::new(0, COMPRESS_NONE);
+        writer.add_trades(1, &trades).unwrap();
+        let mut bytes = writer.finish(&make_dict(&[(1, "SYM")])).unwrap();
+        bytes[HEADER_LEN] ^= 0x01;
+
+        let reader = SegmentReader::open(bytes).unwrap();
+        let meta = &reader.block_index[0];
+        assert!(matches!(
+            reader.read_block(meta),
+            Err(Error::Crc32Mismatch { .. })
+        ));
     }
 
     use proptest::prelude::*;

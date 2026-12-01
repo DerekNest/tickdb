@@ -17,3 +17,11 @@ pub enum Error {
     #[error("as-of join: tolerance must be ≥ 0, got {0}")]
     InvalidTolerance(i64),
 }
+
+/// A column that fails to decode inside a query kernel is reported exactly
+/// as a block that failed to decode inside `Engine::scan` always was.
+impl From<format::Error> for Error {
+    fn from(e: format::Error) -> Self {
+        Error::Storage(storage::Error::Format(e))
+    }
+}

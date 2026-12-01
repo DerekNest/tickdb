@@ -7,9 +7,9 @@ pub mod wal;
 
 mod error;
 pub use compaction::COMPACTION_TRIGGER;
-pub use engine::Engine;
+pub use engine::{Engine, ScanChunk};
 pub use error::Error;
 pub use wal::FsyncPolicy;
 
-// Re-export ColumnBatch for downstream crates.
-pub use format::segment::ColumnBatch;
+// Re-export the scan output types for downstream crates.
+pub use format::segment::{ColumnBatch, RawBlock};
