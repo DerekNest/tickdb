@@ -574,43 +574,88 @@ impl TopN {
         ts >= self.range_start && ts <= self.range_end
     }
 
-    /// Pushes each in-range row, and evicts the smallest entry whenever the
-    /// heap grows past N. The slices are columns of the same rows.
+    /// The entry in N-th place, which is the next to be evicted. `None`
+    /// while the heap holds fewer than N entries (every row gets in then).
+    fn last_place(&self) -> Option<&TopNEntry> {
+        if self.heap.len() < self.n {
+            None
+        } else {
+            self.heap.peek()
+        }
+    }
+
+    /// The smallest volume that can still enter the top N: the last place's
+    /// volume, or 0 (every volume) while the heap is not full.
+    fn smallest_volume(&self) -> u64 {
+        self.last_place().map_or(0, |entry| entry.volume)
+    }
+
+    /// Adds each in-range row that enters the top N, evicting the last
+    /// place to make room. The slices are columns of the same rows.
+    ///
+    /// The plain way is to push every row and then pop the heap's greatest
+    /// entry (the worst rank: smallest volume, then latest ts). Once the
+    /// heap is full, that push and pop leave the heap as it was exactly when
+    /// the popped entry is the row itself, so such a row is skipped without
+    /// touching the heap. With `last` the last place, the row is popped
+    /// when it ranks after `last`:
+    ///   - its volume is smaller than `last.volume`, or
+    ///   - its volume is equal and its ts is later than `last.ts`.
+    ///
+    /// When (volume, ts) are equal too, the two rank the same and the plain
+    /// way's choice depends on the heap's internals; here the row is
+    /// skipped, so the entry already in the top N keeps its place. (Which of
+    /// two such equal entries already inside the heap is evicted later, and
+    /// their order in the result, still depend on the heap.) For distinct
+    /// (volume, ts) pairs the result is the same as the plain way's.
+    ///
+    /// Most rows have a volume below the last place's, so the loop checks
+    /// that first with one comparison against a local copy of it.
     fn add_rows(&mut self, ts: &[i64], size: &[u64], trade_id: &[u64]) {
-        for (i, &ts) in ts.iter().enumerate() {
+        let mut smallest_volume = self.smallest_volume();
+
+        for (i, &volume) in size.iter().enumerate() {
+            if volume < smallest_volume {
+                continue;
+            }
+            let ts = ts[i];
             if !self.in_range(ts) {
                 continue;
             }
-            let entry = TopNEntry {
+            if let Some(last) = self.last_place() {
+                // volume >= last.volume here, so "equal" is the tie case.
+                if volume == last.volume && ts >= last.ts {
+                    continue;
+                }
+            }
+
+            self.heap.push(TopNEntry {
                 trade_id: trade_id[i],
                 ts,
-                volume: size[i],
-            };
-
-            self.heap.push(entry);
+                volume,
+            });
             if self.heap.len() > self.n {
-                self.heap.pop(); // evict the entry with smallest volume
+                self.heap.pop(); // evicts the old last place
             }
+            smallest_volume = self.smallest_volume();
         }
     }
 
     /// False when no in-range row of a block can enter the top N, so the
     /// block's ts and trade_id need not be decoded.
     ///
-    /// Once the heap is full, a row smaller than the heap's smallest volume
-    /// ranks below every entry: `add_rows` would push it and pop it straight
-    /// back out. A row of exactly the smallest volume can still enter (the
-    /// earlier ts wins a tie), so it counts as a possible entry.
+    /// `add_rows` takes no row with a volume below the last place's. A row of
+    /// exactly that volume can still enter (the earlier ts wins a tie), so
+    /// it counts as a possible entry. This looks at volumes only, so it may
+    /// say yes for a block `add_rows` then takes nothing from, never the
+    /// other way round.
     ///
     /// `ts` is `None` when every row of the block is in range.
     fn might_take_a_row(&self, ts: Option<&[i64]>, size: &[u64]) -> bool {
-        if self.heap.len() < self.n {
+        if self.last_place().is_none() {
             return true;
         }
-        let smallest = match self.heap.peek() {
-            Some(entry) => entry.volume,
-            None => return true,
-        };
+        let smallest = self.smallest_volume();
         match ts {
             None => size.iter().any(|&s| s >= smallest),
             Some(ts) => ts
@@ -926,5 +971,159 @@ mod tests {
         );
         let last = bars.last().unwrap();
         assert_eq!((last.trade_count, last.open, last.close), (3, 1.0, 1.5));
+    }
+
+    // ── Top N ────────────────────────────────────────────────────────────────
+
+    /// A row as `(ts, size, trade_id)`.
+    type SizeRow = (i64, u64, u64);
+
+    fn new_top_n(n: usize, range: (i64, i64)) -> TopN {
+        TopN {
+            heap: BinaryHeap::with_capacity(n + 1),
+            n,
+            range_start: range.0,
+            range_end: range.1,
+        }
+    }
+
+    /// Feeds `rows` to `TopN::add_rows` in blocks of `block_rows`, checking
+    /// before each block that `might_take_a_row` says yes whenever
+    /// `add_rows` then changes the heap.
+    fn top_n_in_blocks(
+        n: usize,
+        range: (i64, i64),
+        rows: &[SizeRow],
+        block_rows: usize,
+    ) -> Vec<TopNEntry> {
+        let mut top = new_top_n(n, range);
+        for block in rows.chunks(block_rows) {
+            let ts: Vec<i64> = block.iter().map(|r| r.0).collect();
+            let size: Vec<u64> = block.iter().map(|r| r.1).collect();
+            let trade_id: Vec<u64> = block.iter().map(|r| r.2).collect();
+            let might = top.might_take_a_row(Some(&ts), &size);
+            if ts.iter().all(|&t| top.in_range(t)) {
+                assert_eq!(might, top.might_take_a_row(None, &size));
+            }
+            let before = top.heap.clone().into_sorted_vec();
+            top.add_rows(&ts, &size, &trade_id);
+            if top.heap.clone().into_sorted_vec() != before {
+                assert!(might, "skipped a block that had a row to take");
+            }
+        }
+        let mut result: Vec<TopNEntry> = top.heap.into_iter().collect();
+        result.sort();
+        result
+    }
+
+    /// The previous `add_rows`: push every in-range row, pop the greatest.
+    fn top_n_push_then_pop(n: usize, range: (i64, i64), rows: &[SizeRow]) -> Vec<TopNEntry> {
+        let mut heap = BinaryHeap::new();
+        for &(ts, volume, trade_id) in rows {
+            if ts < range.0 || ts > range.1 {
+                continue;
+            }
+            heap.push(TopNEntry {
+                trade_id,
+                ts,
+                volume,
+            });
+            if heap.len() > n {
+                heap.pop();
+            }
+        }
+        let mut result: Vec<TopNEntry> = heap.into_iter().collect();
+        result.sort();
+        result
+    }
+
+    fn top_n_ref_rows(n: usize, range: (i64, i64), rows: &[SizeRow]) -> Vec<TopNEntry> {
+        top_n_ref(rows, range.0, range.1, n)
+    }
+
+    #[test]
+    fn top_n_tied_volumes_distinct_ts() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        // Sizes 1..=4 over shuffled, distinct timestamps: thousands of rows
+        // tie with the last place on volume, and later rows often have an
+        // earlier ts, so they must enter by ts alone.
+        let mut rows: Vec<SizeRow> = (0..3_000u64)
+            .map(|i| (i as i64 * 3, rng.gen_range(1..=4), i))
+            .collect();
+        for i in (1..rows.len()).rev() {
+            rows.swap(i, rng.gen_range(0..=i));
+        }
+        let sorted_desc: Vec<SizeRow> = {
+            let mut r = rows.clone();
+            r.sort_by_key(|row| std::cmp::Reverse(row.0));
+            r
+        };
+
+        for input in [&rows, &sorted_desc] {
+            for range in [(i64::MIN, i64::MAX), (1_000, 7_000)] {
+                for n in [1, 2, 10, 100, 5_000] {
+                    let expected = top_n_ref_rows(n, range, input);
+                    assert_eq!(top_n_push_then_pop(n, range, input), expected);
+                    for block_rows in [7, 64, 10_000] {
+                        assert_eq!(
+                            top_n_in_blocks(n, range, input, block_rows),
+                            expected,
+                            "n={n} range={range:?} block_rows={block_rows}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_n_exact_duplicates_keep_the_first_seen() {
+        // Rows 2 and 3 tie on (volume, ts) and differ only in trade_id.
+        let rows: &[SizeRow] = &[(1, 5, 1), (2, 3, 2), (2, 3, 3), (4, 1, 4)];
+        let all = (i64::MIN, i64::MAX);
+
+        // n = 2: row 3 equals the last place (row 2) and is skipped, so
+        // the row seen first stays.
+        let top2 = top_n_in_blocks(2, all, rows, 64);
+        let ids: Vec<u64> = top2.iter().map(|e| e.trade_id).collect();
+        assert_eq!(ids, vec![1, 2]);
+
+        // n = 1: the single entry is the largest volume.
+        let top1 = top_n_in_blocks(1, all, rows, 64);
+        assert_eq!(
+            top1,
+            vec![TopNEntry {
+                trade_id: 1,
+                ts: 1,
+                volume: 5
+            }]
+        );
+
+        // n larger than the number of rows: every row, duplicates included.
+        let top10 = top_n_in_blocks(10, all, rows, 64);
+        let pairs: Vec<(u64, i64)> = top10.iter().map(|e| (e.volume, e.ts)).collect();
+        assert_eq!(pairs, vec![(5, 1), (3, 2), (3, 2), (1, 4)]);
+        let mut ids: Vec<u64> = top10.iter().map(|e| e.trade_id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+
+        // Many duplicates, with and without ties on volume alone: the
+        // (volume, ts) pairs of the result always match the reference.
+        let mut rng = SmallRng::seed_from_u64(8);
+        let dup_rows: Vec<SizeRow> = (0..2_000u64)
+            .map(|i| (rng.gen_range(0..50), rng.gen_range(1..=3), i))
+            .collect();
+        for n in [1, 3, 10, 2_500] {
+            for block_rows in [7, 100] {
+                let pairs = |entries: Vec<TopNEntry>| -> Vec<(u64, i64)> {
+                    entries.iter().map(|e| (e.volume, e.ts)).collect()
+                };
+                assert_eq!(
+                    pairs(top_n_in_blocks(n, all, &dup_rows, block_rows)),
+                    pairs(top_n_ref_rows(n, all, &dup_rows)),
+                    "n={n} block_rows={block_rows}"
+                );
+            }
+        }
     }
 }
