@@ -316,3 +316,16 @@ multi-byte values (slower than the plain loop); a one-byte check alone (did
 nothing for the multi-byte columns). Proptests compare the batch decoders
 with scalar copies of the old ones on arbitrary bytes, values and errors.
 Results and segment bytes identical. Gate: 232 passed, 0 failed, 3 ignored.
+
+## 7. Thin LTO for the bench crate — not kept (reverted, no commit)
+
+**What was tried.** `bench/tickdb_bench_rs` is its own Cargo workspace and
+builds with `opt-level = 3` only; the main workspace adds `lto = "thin"`. The
+bench profile was changed to match.
+
+**Result.** Three runs of `query_only`, 20 warm repetitions each: OHLCV
+6.5 / 6.5 / 6.5 ms against 6.7 / 6.8 before (about 3%), VWAP 4.0 / 4.6 / 4.0
+against 4.0 / 4.0, top 10 5.2 / 5.2 / 5.1 against 5.1 / 5.3. Nothing outside
+the 3% build-to-build noise seen in entry 3, so by the plan's rule it was
+reverted. The hot code is already inside the `format` and `query` crates
+where the compiler can inline it without LTO.
