@@ -577,8 +577,7 @@ impl RawBlock {
 
     /// Price mantissas; the price of row `i` is `mantissa[i] * 10^exponent`.
     pub fn decode_price_mantissa(&self) -> Result<Vec<i64>, Error> {
-        let prices = dz::decode(&self.body[self.price.clone()], self.rows())?;
-        Ok(prices.iter().map(|p| p.mantissa).collect())
+        dz::decode_mantissas(&self.body[self.price.clone()], self.rows())
     }
 
     pub fn decode_size(&self) -> Result<Vec<u64>, Error> {

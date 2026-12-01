@@ -73,7 +73,53 @@ pub fn decode(src: &[u8], n_rows: usize) -> Result<Vec<Decimal64>, Error> {
     if n_rows == 0 {
         return Ok(Vec::new());
     }
+    let header = check_header(src, n_rows)?;
+    if header.fallback {
+        decode_fallback_path(src, n_rows)
+    } else {
+        let mut out = Vec::with_capacity(n_rows);
+        decode_delta_path(src, n_rows, header.first_raw, |mantissa| {
+            out.push(Decimal64 {
+                mantissa,
+                exponent: header.exponent,
+            })
+        })?;
+        Ok(out)
+    }
+}
 
+/// Decodes exactly `n_rows` prices from `src` and returns only their
+/// mantissas: the same as `decode(src, n_rows)` followed by taking
+/// `.mantissa` of each price, but on the usual delta path it writes the
+/// mantissas straight into the result without building `Decimal64`s.
+pub fn decode_mantissas(src: &[u8], n_rows: usize) -> Result<Vec<i64>, Error> {
+    if n_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let header = check_header(src, n_rows)?;
+    if header.fallback {
+        // Rare (only when rescaling would overflow); not worth a second copy.
+        Ok(decode_fallback_path(src, n_rows)?
+            .iter()
+            .map(|p| p.mantissa)
+            .collect())
+    } else {
+        let mut out = Vec::with_capacity(n_rows);
+        decode_delta_path(src, n_rows, header.first_raw, |mantissa| out.push(mantissa))?;
+        Ok(out)
+    }
+}
+
+/// The fixed 10-byte header at the start of a price column.
+struct Header {
+    fallback: bool,
+    exponent: i8,
+    /// The first mantissa (delta path) or the first f64's bits (fallback).
+    first_raw: i64,
+}
+
+/// Checks that `src` can hold `n_rows` (≥ 1) prices and reads its header.
+fn check_header(src: &[u8], n_rows: usize) -> Result<Header, Error> {
     // We need at least the 2-byte header + 8-byte first value.
     if src.len() < 10 {
         return Err(Error::Truncated {
@@ -91,16 +137,12 @@ pub fn decode(src: &[u8], n_rows: usize) -> Result<Vec<Decimal64>, Error> {
         });
     }
 
-    let flags = src[0];
-    let exponent = src[1] as i8;
     let s = &src[2..10];
-    let first_raw = i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-
-    if flags & FLAG_FALLBACK != 0 {
-        decode_fallback_path(src, n_rows)
-    } else {
-        decode_delta_path(src, n_rows, exponent, first_raw)
-    }
+    Ok(Header {
+        fallback: src[0] & FLAG_FALLBACK != 0,
+        exponent: src[1] as i8,
+        first_raw: i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
+    })
 }
 
 // ── Delta path ────────────────────────────────────────────────────────────────
@@ -145,35 +187,26 @@ fn encode_delta_path(mantissas: &[i64], exponent: i8, buf: &mut Vec<u8>) {
     }
 }
 
+/// Hands each of the `n_rows` mantissas to `emit`, in order: the first one
+/// from the header, then each previous one plus the next zigzag delta.
 fn decode_delta_path(
     src: &[u8],
     n_rows: usize,
-    exponent: i8,
     first_mantissa: i64,
-) -> Result<Vec<Decimal64>, Error> {
-    let mut out = Vec::with_capacity(n_rows);
-    out.push(Decimal64 {
-        mantissa: first_mantissa,
-        exponent,
-    });
+    mut emit: impl FnMut(i64),
+) -> Result<(), Error> {
+    emit(first_mantissa);
 
-    let mut pos = 10usize; // past flags(1) + exp(1) + first(8)
+    // The deltas start past flags(1) + exp(1) + first(8).
     let mut prev = first_mantissa;
-
-    for _ in 1..n_rows {
-        let (delta, consumed) = varint::decode_i64(&src[pos..])?;
-        pos += consumed;
+    varint::decode_each(&src[10..], n_rows - 1, |zigzagged| {
         // wrapping_add is the exact inverse of encode's wrapping_sub — see
         // the comment in encode_delta_path.
-        let m = prev.wrapping_add(delta);
-        out.push(Decimal64 {
-            mantissa: m,
-            exponent,
-        });
+        let m = prev.wrapping_add(varint::zigzag_decode(zigzagged));
+        emit(m);
         prev = m;
-    }
-
-    Ok(out)
+    })?;
+    Ok(())
 }
 
 // ── Fallback path (f64 XOR) ───────────────────────────────────────────────────
@@ -334,5 +367,96 @@ mod tests {
         fn prop_decode_no_panic(data: Vec<u8>, n in 0usize..512) {
             let _ = decode(&data, n);
         }
+
+        #[test]
+        fn prop_batch_matches_scalar(
+            flags in prop_oneof![Just(0u8), Just(FLAG_FALLBACK), any::<u8>()],
+            head in proptest::collection::vec(any::<u8>(), 0..11),
+            body in crate::varint::test_bytes::tricky_bytes(),
+            n in 0usize..400,
+        ) {
+            // `flags` then `head` stand in for the 10-byte header, sometimes short.
+            let src = [vec![flags], head, body].concat();
+            check_against_scalar(&src, n)?;
+        }
+
+        #[test]
+        fn prop_batch_matches_scalar_on_real_columns(
+            mantissas in proptest::collection::vec(any::<i64>(), 1..300),
+            exponents in proptest::collection::vec(-8i8..=0, 1..300),
+            cut in any::<proptest::sample::Index>(),
+            extra in 0usize..3,
+        ) {
+            // Mixed exponents and huge mantissas sometimes take the fallback path.
+            let prices: Vec<Decimal64> = mantissas.iter().zip(exponents.iter().cycle())
+                .map(|(&mantissa, &exponent)| Decimal64 { mantissa, exponent })
+                .collect();
+            let mut buf = Vec::new();
+            encode(&prices, &mut buf);
+            let end = cut.index(buf.len() + 1);
+            for n in [prices.len(), prices.len() + extra, prices.len().saturating_sub(extra)] {
+                check_against_scalar(&buf, n)?;
+                check_against_scalar(&buf[..end], n)?;
+            }
+        }
+    }
+
+    /// `decode` and `decode_mantissas` must both give what the old scalar
+    /// `decode` gave (for `decode_mantissas`: its mantissas).
+    fn check_against_scalar(src: &[u8], n: usize) -> Result<(), TestCaseError> {
+        let want = decode_scalar(src, n);
+        prop_assert_eq!(format!("{:?}", decode(src, n)), format!("{:?}", want));
+        let want_mantissas = want.map(|p| p.iter().map(|p| p.mantissa).collect::<Vec<_>>());
+        prop_assert_eq!(
+            format!("{:?}", decode_mantissas(src, n)),
+            format!("{:?}", want_mantissas)
+        );
+        Ok(())
+    }
+
+    /// `decode` as it was before the batch varint decoder: one
+    /// `varint::decode_i64` call per row. The fallback path is unchanged,
+    /// so the reference calls it as it is.
+    fn decode_scalar(src: &[u8], n_rows: usize) -> Result<Vec<Decimal64>, Error> {
+        if n_rows == 0 {
+            return Ok(Vec::new());
+        }
+        if src.len() < 10 {
+            return Err(Error::Truncated {
+                expected: 10 - src.len().min(10),
+            });
+        }
+        let min_needed = 10 + n_rows.saturating_sub(1);
+        if n_rows > 1 && src.len() < min_needed {
+            return Err(Error::AllocationGuard {
+                declared: n_rows,
+                remaining: src.len(),
+            });
+        }
+        let flags = src[0];
+        let exponent = src[1] as i8;
+        let s = &src[2..10];
+        let first_mantissa = i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        if flags & FLAG_FALLBACK != 0 {
+            return decode_fallback_path(src, n_rows);
+        }
+        let mut out = Vec::with_capacity(n_rows);
+        out.push(Decimal64 {
+            mantissa: first_mantissa,
+            exponent,
+        });
+        let mut pos = 10usize;
+        let mut prev = first_mantissa;
+        for _ in 1..n_rows {
+            let (delta, consumed) = varint::decode_i64(&src[pos..])?;
+            pos += consumed;
+            let m = prev.wrapping_add(delta);
+            out.push(Decimal64 {
+                mantissa: m,
+                exponent,
+            });
+            prev = m;
+        }
+        Ok(out)
     }
 }

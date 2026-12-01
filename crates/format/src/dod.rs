@@ -127,15 +127,14 @@ pub fn decode(src: &[u8], n_rows: usize) -> Result<Vec<i64>, Error> {
     let mut prev_delta = first_delta;
     let mut prev_ts = second;
 
-    for _ in 2..n_rows {
-        let (dod, consumed) = varint::decode_i64(&src[pos..])?;
-        pos += consumed;
+    varint::decode_each(&src[pos..], n_rows - 2, |zigzagged| {
+        let dod = varint::zigzag_decode(zigzagged);
         let delta = dod.wrapping_add(prev_delta);
         let ts = prev_ts.wrapping_add(delta);
         out.push(ts);
         prev_delta = delta;
         prev_ts = ts;
-    }
+    })?;
 
     Ok(out)
 }
@@ -247,5 +246,87 @@ mod tests {
             // Decoder must never panic on arbitrary bytes for any declared row count.
             let _ = decode(&data, n);
         }
+
+        #[test]
+        fn prop_batch_matches_scalar(
+            head in proptest::collection::vec(any::<u8>(), 0..12),
+            body in crate::varint::test_bytes::tricky_bytes(),
+            n in 0usize..400,
+        ) {
+            // `head` stands in for the 8-byte first timestamp, sometimes short.
+            let src = [head, body].concat();
+            prop_assert_eq!(
+                format!("{:?}", decode(&src, n)),
+                format!("{:?}", decode_scalar(&src, n))
+            );
+        }
+
+        #[test]
+        fn prop_batch_matches_scalar_on_real_columns(
+            ts_raw in proptest::collection::vec(any::<i64>(), 0..300),
+            cut in any::<proptest::sample::Index>(),
+            extra in 0usize..3,
+        ) {
+            let mut ts = ts_raw;
+            ts.sort_unstable();
+            let mut buf = Vec::new();
+            encode(&ts, &mut buf);
+            let end = cut.index(buf.len() + 1);
+            for n in [ts.len(), ts.len() + extra, ts.len().saturating_sub(extra)] {
+                prop_assert_eq!(
+                    format!("{:?}", decode(&buf, n)),
+                    format!("{:?}", decode_scalar(&buf, n))
+                );
+                prop_assert_eq!(
+                    format!("{:?}", decode(&buf[..end], n)),
+                    format!("{:?}", decode_scalar(&buf[..end], n))
+                );
+            }
+        }
+    }
+
+    /// `decode` as it was before the batch varint decoder: one
+    /// `varint::decode_i64` call per row. The reference `decode` must match.
+    fn decode_scalar(src: &[u8], n_rows: usize) -> Result<Vec<i64>, Error> {
+        if n_rows == 0 {
+            return Ok(Vec::new());
+        }
+        if src.len() < 8 {
+            return Err(Error::Truncated {
+                expected: 8 - src.len(),
+            });
+        }
+        let min_needed = 8 + n_rows.saturating_sub(1);
+        if src.len() < min_needed {
+            return Err(Error::AllocationGuard {
+                declared: n_rows,
+                remaining: src.len(),
+            });
+        }
+        let mut out = Vec::with_capacity(n_rows);
+        let first = i64::from_le_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ]);
+        out.push(first);
+        if n_rows == 1 {
+            return Ok(out);
+        }
+        let mut pos = 8usize;
+        let (first_delta, consumed) = varint::decode_i64(&src[pos..])?;
+        pos += consumed;
+        let second = first.wrapping_add(first_delta);
+        out.push(second);
+        let mut prev_delta = first_delta;
+        let mut prev_ts = second;
+        for _ in 2..n_rows {
+            let (dod, consumed) = varint::decode_i64(&src[pos..])?;
+            pos += consumed;
+            let delta = dod.wrapping_add(prev_delta);
+            let ts = prev_ts.wrapping_add(delta);
+            out.push(ts);
+            prev_delta = delta;
+            prev_ts = ts;
+        }
+        Ok(out)
     }
 }

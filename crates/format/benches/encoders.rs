@@ -179,10 +179,7 @@ fn bench_columns(c: &mut Criterion) {
         b.iter(|| dod::decode(black_box(&enc.ts), N).unwrap());
     });
     group.bench_function("price_mantissa", |b| {
-        b.iter(|| {
-            let prices = dz::decode(black_box(&enc.price), N).unwrap();
-            prices.iter().map(|p| p.mantissa).collect::<Vec<i64>>()
-        });
+        b.iter(|| dz::decode_mantissas(black_box(&enc.price), N).unwrap());
     });
     group.bench_function("size", |b| {
         b.iter(|| size_col::decode(black_box(&enc.size), N).unwrap());
