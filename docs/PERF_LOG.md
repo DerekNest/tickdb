@@ -99,3 +99,54 @@ top 10. Gate: 199 passed, 0 failed, 3 ignored (sim excluded).
 
 **Known side effect.** A column that is corrupt but still passes the block
 CRC no longer raises an error in a query that doesn't read it.
+
+## 2. OHLCV: one map lookup per run of rows — kept (`853303a`)
+
+**What changed.** The OHLCV loop used to find each row's bar with two
+128-bit divisions and a `BTreeMap` lookup, 2,000,000 times, to build 33,333
+bars. Now the bar being built lives in local variables with its bucket's
+first and last timestamp. A row inside that interval updates the local bar
+with two comparisons. Only a row outside it ends the run: the finished bar is
+merged into the map once and the bucket arithmetic runs once for the new bar.
+
+**Why it is faster.** Rows come out of a block in time order, so about 60 in
+a row belong to the same minute. The expensive step now runs once per run
+instead of once per row. Nothing relies on the order for correctness: an
+out-of-order row just ends the run early, and a unit test feeds shuffled rows
+to prove the result equals row-at-a-time processing.
+
+| warm, ms | before | after | DuckDB (tuned SQL) | gap after |
+|---|---|---|---|---|
+| OHLCV | 84.2 / 84.3 | 45.0 / 45.2 | 23.2 / 23.3 | 1.9x |
+
+First execution: 71.8 / 71.9 (was 103.9 / 104.0). VWAP and top 10 unchanged
+within 3%. All 33,333 bars identical to before, field by field, on the
+benchmark data. Gate: 204 passed, 0 failed, 3 ignored.
+
+## 3. Top N: compare with Nth place before touching the heap — kept (`dc823dc`)
+
+**What changed.** Every row used to be pushed onto the heap and the smallest
+entry popped straight back off: about 2,000,000 heap operations to keep 10
+trades. Now each row's size is first compared with the current tenth-place
+volume, held in a local variable. A smaller row is skipped on that one
+comparison. A row of equal volume is skipped unless its timestamp is earlier
+than tenth place's, which is exactly the case where push-then-pop would have
+thrown it out again.
+
+**Why it is faster.** Almost every row loses to tenth place, and finding that
+out costs one integer comparison instead of two heap operations.
+
+| warm, ms | before | after | DuckDB | gap after |
+|---|---|---|---|---|
+| top 10 | 60.4 / 60.8 | 44.2 / 44.2 | 3.9 / 3.9 | 11x |
+
+First execution: 44.3 / 44.6 (was 60.4 / 60.4). Top 1, 10 and 100 identical
+to before on the benchmark data. Warm OHLCV read 46.3 / 46.4 in this run
+against 45.0 / 45.2 in the previous one with no OHLCV code changed; treat
+differences of 3% between builds as noise. Gate: 206 passed, 0 failed,
+3 ignored.
+
+**Tie behaviour.** For rows with distinct (volume, timestamp) the result is
+the same as before. An exact (volume, timestamp) duplicate of the last place
+is now skipped, so the first one seen keeps its place; before, that depended
+on the heap's internal layout.
