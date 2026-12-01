@@ -150,3 +150,65 @@ differences of 3% between builds as noise. Gate: 206 passed, 0 failed,
 the same as before. An exact (volume, timestamp) duplicate of the last place
 is now skipped, so the first one seen keeps its place; before, that depended
 on the heap's internal layout.
+
+## 4. Blocks on several threads, merged in block order — kept (`8d023e6`)
+
+**What changed.** A query now lists the blocks it must visit
+(`Engine::scan_units`), and worker threads (`std::thread::scope`, no new
+dependency) each take the next block number from a shared counter. A worker
+turns its block into a small partial result: a sum and a volume for VWAP, the
+block's finished bars for OHLCV, the block's own top N for top N. The calling
+thread then combines the partials in block order. `Db::with_threads(n)` sets
+the count; the default is the number of cores. One block or one thread spawns
+nothing.
+
+**Why it is faster.** After items 1–3 nearly all the time was checksumming,
+decompressing and decoding blocks, and every block can be done without
+looking at any other. This machine has 10 cores (4 fast, 6 slow) and the
+query was using one.
+
+**Why the answer doesn't depend on the thread count.** Threads only decide who
+computes each block's partial result. The partials are always combined on one
+thread in block order, so 1 thread and 10 threads do the same arithmetic in
+the same order. The tests assert bit-for-bit equality at 1, 2, 3 and 8
+threads. For top N the workers share a lower bound on the final Nth-place
+volume so they can skip decoding blocks with no candidate; the merge only
+keeps candidates at or above the bound's final value, which is the same on
+every run.
+
+| warm, ms | before | after (10 threads) | DuckDB (10 threads) | gap after |
+|---|---|---|---|---|
+| OHLCV | 46.3 / 46.4 | 9.0 / 9.1 | 23.7 / 24.4 (tuned SQL) | tickdb 2.6x faster |
+| VWAP | 35.7 / 35.8 | 5.7 / 5.8 | 2.6 / 2.6 | 2.2x |
+| top 10 | 44.2 / 44.2 | 7.1 / 7.2 | 4.0 / 4.0 | 1.8x |
+
+First execution: OHLCV 14.9 / 19.4, VWAP 7.1 / 9.7, top 10 8.6 / 8.6.
+
+One thread on both sides (`TICKDB_QUERY_THREADS=1 DUCKDB_THREADS=1`), warm:
+
+| ms | tickdb | DuckDB |
+|---|---|---|
+| OHLCV | 47.2 / 48.1 | 73.6 / 75.1 |
+| VWAP | 35.9 / 36.7 | 10.6 / 10.9 |
+| top 10 | 44.8 / 44.9 | 13.4 / 13.4 |
+
+So single-threaded tickdb did not regress (within 2–3% of item 3), and the
+speed-up from 10 cores is about 5–6x for tickdb and about 3–4x for DuckDB.
+
+**VWAP's last digits changed, and got more accurate.** VWAP is now the sum
+of per-block subtotals instead of one running sum over 2,000,000 products.
+The result moved from `43244.62954372858` to `43244.62954368667`. An exact
+integer computation gives 43244.629543686658…, and DuckDB prints
+`43244.6295436887`. OHLCV bars and top N are identical to before.
+
+**On the OHLCV result.** tickdb is now faster than DuckDB here, on this data,
+against the fastest correct DuckDB SQL I found. The reason is specific:
+tickdb stores trades sorted by time, so building bars is a single pass with a
+few comparisons per row, while DuckDB runs a general hash aggregation that
+can't assume the Parquet file is sorted. It is not a claim about DuckDB in
+general, and there may be a faster way to ask DuckDB that I didn't find.
+
+**Left as it is.** Bars for all blocks are held until the merge (about
+126 MB for 1-second bars over this data set). The HTTP server holds the
+engine lock for the whole query as before, and a query now uses every core
+while it does. Gate: 212 passed, 0 failed, 3 ignored.
