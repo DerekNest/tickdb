@@ -178,7 +178,7 @@ every run.
 
 | warm, ms | before | after (10 threads) | DuckDB (10 threads) | gap after |
 |---|---|---|---|---|
-| OHLCV | 46.3 / 46.4 | 9.0 / 9.1 | 23.7 / 24.4 (tuned SQL) | tickdb 2.6x faster |
+| OHLCV | 46.3 / 46.4 | 9.0 / 9.1 | 23.7 / 24.4 (tuned SQL, `.fetchall()`) | see the correction in 4b |
 | VWAP | 35.7 / 35.8 | 5.7 / 5.8 | 2.6 / 2.6 | 2.2x |
 | top 10 | 44.2 / 44.2 | 7.1 / 7.2 | 4.0 / 4.0 | 1.8x |
 
@@ -201,7 +201,9 @@ The result moved from `43244.62954372858` to `43244.62954368667`. An exact
 integer computation gives 43244.629543686658…, and DuckDB prints
 `43244.6295436887`. OHLCV bars and top N are identical to before.
 
-**On the OHLCV result.** tickdb is now faster than DuckDB here, on this data,
+**On the OHLCV result (corrected in 4b: the DuckDB figure in this table is
+inflated by Python-object conversion, and the real margin is 1.8x, not
+2.6x).** tickdb is now faster than DuckDB here, on this data,
 against the fastest correct DuckDB SQL I found. The reason is specific:
 tickdb stores trades sorted by time, so building bars is a single pass with a
 few comparisons per row, while DuckDB runs a general hash aggregation that
@@ -212,3 +214,105 @@ general, and there may be a faster way to ask DuckDB that I didn't find.
 126 MB for 1-second bars over this data set). The HTTP server holds the
 engine lock for the whole query as before, and a query now uses every core
 while it does. Gate: 212 passed, 0 failed, 3 ignored.
+
+## 4b. Correction: DuckDB was paying for Python objects — harness fixed (`f9e62a3`)
+
+**What was wrong.** The harness timed DuckDB with `.fetchall()`, which turns
+the result into Python objects inside the timed region: 33,333 bars times 7
+columns for OHLCV. tickdb's side only builds a Rust `Vec`. So DuckDB's OHLCV
+time included work tickdb never did, and entry 4's "tickdb 2.6x faster" was
+too generous to tickdb. Raised by the session that started this one before
+the claim went anywhere but this log.
+
+**Measured** (warm connection, median of 15, ms):
+
+| DuckDB query | `.fetchall()` | Arrow table | numpy | `SELECT count(*) FROM (q)` |
+|---|---|---|---|---|
+| OHLCV, tuned SQL | 23.3 | 15.8 | 16.2 | 7.2 |
+| OHLCV, published SQL | 64.2 | 29.6 | 40.6 | 18.5 |
+| VWAP | 2.7 | 2.7 | 2.7 | 0.2 |
+| top 10 | 4.0 | 3.9 | 4.3 | 2.4 |
+
+The `count(*)` column is not a fair lower bound: DuckDB drops the
+aggregates nobody reads (VWAP "runs" in 0.2 ms), so it is here only to show
+that. VWAP and top 10 return 1 and 10 rows and don't move.
+
+**Fix.** Every DuckDB query is now timed with `to_arrow_table()`, which keeps
+the result columnar, the closest match to a Rust `Vec`. The `.fetchall()`
+timings are still printed as `*_warm_fetchall` lines, as a footnote.
+
+**Item 4 re-measured with the fixed harness** (same code as `8d023e6`, warm):
+
+| ms | tickdb (10 threads) | DuckDB (10 threads, Arrow) | |
+|---|---|---|---|
+| OHLCV | 8.8 / 8.8 | 15.6 / 15.7 (tuned SQL) | tickdb 1.8x faster |
+| VWAP | 5.6 / 5.7 | 2.6 / 2.7 | DuckDB 2.1x faster |
+| top 10 | 7.0 / 7.0 | 3.9 / 3.9 | DuckDB 1.8x faster |
+
+So the OHLCV claim survives, smaller: 1.8x, not 2.6x. Every DuckDB number
+from here on is the Arrow one.
+
+## 5. zstd: one-shot decompress into a pre-sized buffer — kept (`3525dac`)
+
+**What changed.** `zstd::decode_all` is a streaming decoder: it grew a buffer
+as it went, and the result was then copied again into the block's body. Now
+the reader works out the largest a block can be from its row count (at most
+42 bytes per row plus 20 bytes of section headers, capped at 65,536 rows, so
+about 2.75 MB), reserves that once, and zstd writes the whole frame straight
+into it.
+
+**Why it is faster.** The decompression is the same work. The reallocations
+and the extra copy of 25.6 MB are gone.
+
+**Safety.** The frames don't carry their decompressed size, so the bound
+comes from the row count, and a corrupt footer can't make the reader allocate
+more than the cap. A frame that would decompress past the bound is an error.
+Proptests compare the new path with `zstd::decode_all` on garbage, truncated
+and bit-flipped frames.
+
+| warm, ms | before | after | DuckDB | gap after |
+|---|---|---|---|---|
+| OHLCV | 8.8 / 8.8 | 8.4 / 8.4 | 15.6 / 15.8 | tickdb 1.9x faster |
+| VWAP | 5.6 / 5.7 | 5.2 / 5.2 | 2.6 / 2.6 | 2.0x |
+| top 10 | 7.0 / 7.0 | 6.5 / 6.5 | 3.9 / 4.0 | 1.7x |
+
+Gains of 5–8%, both runs agreeing to 0.1 ms. Criterion, one block: 305.8 µs
+to 252.6 µs (−17%). Tried and dropped: a per-thread reused decompression
+context (−1.3%, not worth the code). Results identical; a freshly ingested
+segment is byte-identical to the old one. Gate: 225 passed, 0 failed,
+3 ignored.
+
+**Behaviour difference.** A frame whose header asks for a window over 128 MB
+used to be refused by the streaming decoder. The one-shot decoder doesn't
+need a window, so it decodes such a frame, with the output still capped. The
+writer never produces one.
+
+## 6. Varint columns decoded 8 bytes at a time — kept (`6666f23`)
+
+**What changed.** The old decoder handled one byte at a time: a new
+sub-slice, a bounds check, an overflow check and a `Result` per byte. The new
+`varint::decode_each` loads 8 bytes as one integer. If none of the 8 has its
+continuation bit set, they are 8 one-byte values and all 8 are emitted at
+once (nearly every price delta is one byte). Otherwise one bit operation
+(`trailing_zeros` on the inverted continuation bits) says where the next
+value ends, and its 7-bit groups are read out of the word. Values longer than
+8 bytes and the last 7 bytes of a column go through the old scalar decoder,
+so every error comes from the same code as before. Prices now decode straight
+into mantissas with no intermediate `Decimal64` vector. No `unsafe`.
+
+**Why it is faster.** Fewer branches and bounds checks per value, and for
+prices 8 values per step.
+
+| warm, ms | before | after | DuckDB | gap after |
+|---|---|---|---|---|
+| OHLCV | 8.4 / 8.4 | 6.7 / 6.8 | 15.7 / 15.8 | tickdb 2.3x faster |
+| VWAP | 5.2 / 5.2 | 4.0 / 4.0 | 2.6 / 2.9 | 1.4–1.5x |
+| top 10 | 6.5 / 6.5 | 5.1 / 5.3 | 3.9 / 4.0 | 1.3x |
+
+First execution: OHLCV 11.6 / 13.7, VWAP 5.0 / 5.2, top 10 6.6 / 6.8.
+Criterion, per 65,536 rows: ts 284 to 165 µs, price 224 to 22.5 µs, size 268
+to 147 µs, trade_id 245 to 142 µs. Tried and dropped: a bit-trick gather for
+multi-byte values (slower than the plain loop); a one-byte check alone (did
+nothing for the multi-byte columns). Proptests compare the batch decoders
+with scalar copies of the old ones on arbitrary bytes, values and errors.
+Results and segment bytes identical. Gate: 232 passed, 0 failed, 3 ignored.
