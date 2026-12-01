@@ -2,6 +2,7 @@ pub mod compress;
 pub mod dict;
 pub mod dod;
 pub mod dz;
+pub mod parallel;
 pub mod rle;
 pub mod segment;
 pub mod size_col;

@@ -1,5 +1,6 @@
-//! A small ordered parallel map, used to read and aggregate scan units
-//! (segment blocks) on several threads at once.
+//! A small ordered parallel map, used to encode segment blocks on several
+//! threads when writing (`SegmentWriter::add_trades`) and to read and
+//! aggregate scan units (segment blocks) when querying (the `query` crate).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -28,7 +28,9 @@ use std::ops::Range;
 use crc32fast::Hasher as Crc32Hasher;
 
 use crate::{
-    compress, dod, dz, rle, size_col,
+    compress, dod, dz,
+    parallel::map_in_order,
+    rle, size_col,
     types::{SymbolId, Trade},
     Error,
 };
@@ -175,10 +177,15 @@ pub struct SegmentWriter {
     block_index: Vec<BlockMeta>,
     /// Outer compression method applied after domain encoding.
     compression: u8,
+    /// How many threads `add_trades` may use to encode and compress blocks.
+    /// 1 means everything runs on the calling thread.
+    threads: usize,
 }
 
 impl SegmentWriter {
-    /// Creates a new writer.
+    /// Creates a new writer that encodes blocks on as many threads as the
+    /// machine can run at once (`std::thread::available_parallelism`, or 1
+    /// if that is unknown). The file written is the same for any thread count.
     ///
     /// `created_unix_s` is the wall-clock creation time, stored in the header
     /// for informational purposes only (not used for query correctness).
@@ -189,7 +196,15 @@ impl SegmentWriter {
             buf,
             block_index: Vec::new(),
             compression,
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
         }
+    }
+
+    /// Uses at most `threads` threads per `add_trades` call; 0 is treated
+    /// as 1, and 1 means everything runs on the calling thread.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
     }
 
     /// Encodes all trades for one symbol into one or more blocks and appends
@@ -197,108 +212,37 @@ impl SegmentWriter {
     ///
     /// **Precondition:** `trades` must be sorted by `(ts, trade_id)` and have
     /// had duplicates removed.  The writer does not re-sort or re-dedup.
+    ///
+    /// Each block is encoded and compressed without looking at any other
+    /// block, so that work runs on several threads. Placing a block in the
+    /// file cannot: its offset is the total size of the blocks before it. So
+    /// the blocks are appended afterwards, one at a time, in chunk order,
+    /// exactly as if they had been encoded one after another.
+    ///
+    /// Memory: all compressed blocks of this call are held until they are
+    /// appended. The trades are already all in memory and the whole file is
+    /// built in one `Vec` anyway, so this adds at most one more copy of this
+    /// call's compressed bytes, for a moment.
     pub fn add_trades(&mut self, symbol_id: SymbolId, trades: &[Trade]) -> Result<(), Error> {
         // Split into BLOCK_ROWS-sized chunks; the last chunk may be short.
-        for chunk in trades.chunks(BLOCK_ROWS) {
-            self.write_block(symbol_id, chunk)?;
+        let chunks: Vec<&[Trade]> = trades.chunks(BLOCK_ROWS).collect();
+        let compression = self.compression;
+        let encoded = map_in_order(&chunks, self.threads, |chunk| {
+            encode_block(symbol_id, chunk, compression)
+        });
+        for block in encoded {
+            self.append_block(block?);
         }
         Ok(())
     }
 
-    fn write_block(&mut self, symbol_id: SymbolId, trades: &[Trade]) -> Result<(), Error> {
-        let n = trades.len();
-        assert!(n > 0, "write_block called with empty slice");
-
-        // ── Domain-encode each column ────────────────────────────────────────
-
-        // Timestamp column (delta-of-delta)
-        let ts_vals: Vec<i64> = trades.iter().map(|t| t.ts).collect();
-        let mut ts_bytes = Vec::new();
-        dod::encode(&ts_vals, &mut ts_bytes);
-
-        // Price column (delta + zigzag on mantissas)
-        let prices: Vec<crate::dz::Decimal64> = trades.iter().map(|t| t.price).collect();
-        let mut price_bytes = Vec::new();
-        dz::encode(&prices, &mut price_bytes);
-
-        // Size column (plain varint)
-        let sizes: Vec<u64> = trades.iter().map(|t| t.size).collect();
-        let mut size_bytes = Vec::new();
-        size_col::encode(&sizes, &mut size_bytes);
-
-        // Side column (run-length)
-        let sides: Vec<u8> = trades.iter().map(|t| t.side.as_u8()).collect();
-        let mut side_bytes = Vec::new();
-        rle::encode(&sides, &mut side_bytes);
-
-        // trade_id column (plain varint — ids are large but delta-incompressible)
-        let trade_ids: Vec<u64> = trades.iter().map(|t| t.trade_id).collect();
-        let mut trade_id_bytes = Vec::new();
-        size_col::encode(&trade_ids, &mut trade_id_bytes);
-
-        // ── Assemble domain-encoded block body ───────────────────────────────
-        //
-        // Format: for each column: [len: u32 LE][column bytes]
-        // Columns in order: ts, price, size, side, trade_id.
-        let mut domain_body = Vec::new();
-        for col in &[
-            &ts_bytes,
-            &price_bytes,
-            &size_bytes,
-            &side_bytes,
-            &trade_id_bytes,
-        ] {
-            domain_body.extend_from_slice(&(col.len() as u32).to_le_bytes());
-            domain_body.extend_from_slice(col);
-        }
-
-        // ── Outer compression ────────────────────────────────────────────────
-        let mut compressed_body = Vec::new();
-        let actual_compression =
-            compress::compress(&domain_body, self.compression, &mut compressed_body)?;
-
-        // ── CRC32c of the compressed block body ──────────────────────────────
-        let mut h = Crc32Hasher::new();
-        h.update(&compressed_body);
-        let crc = h.finalize();
-
-        // ── Zone-map stats ───────────────────────────────────────────────────
-        // ts_vals is non-empty (assert above); fold is infallible.
-        let min_ts = ts_vals.iter().copied().fold(i64::MAX, i64::min);
-        let max_ts = ts_vals.iter().copied().fold(i64::MIN, i64::max);
-
-        // Price zone map uses the common exponent determined during encode.
-        // We read that exponent back from the encoded price header (byte[1]).
-        // If the fallback path was used, exponent is 0 (a safe default for pruning).
-        let block_exponent = if price_bytes.is_empty() {
-            0i8
-        } else {
-            price_bytes[1] as i8
-        };
-        let min_price = prices.iter().map(|p| p.mantissa).min().unwrap_or(0);
-        let max_price = prices.iter().map(|p| p.mantissa).max().unwrap_or(0);
-
-        // ── Record block metadata ────────────────────────────────────────────
-        let file_offset = self.buf.len() as u64;
-        let byte_len = compressed_body.len() as u32;
-
-        self.block_index.push(BlockMeta {
-            symbol_id,
-            row_count: n as u32,
-            min_ts,
-            max_ts,
-            min_price,
-            max_price,
-            exponent: block_exponent,
-            file_offset,
-            byte_len,
-            crc32c: crc,
-            encoding_flags: actual_compression as u16,
-        });
-
-        // ── Append compressed block to file buffer ───────────────────────────
-        self.buf.extend_from_slice(&compressed_body);
-        Ok(())
+    /// Puts one encoded block at the end of the file and records its index
+    /// entry, now that its offset is known.
+    fn append_block(&mut self, block: EncodedBlock) {
+        let mut meta = block.meta;
+        meta.file_offset = self.buf.len() as u64;
+        self.block_index.push(meta);
+        self.buf.extend_from_slice(&block.body);
     }
 
     /// Finalises the segment, writes the footer, and returns the complete file bytes.
@@ -345,6 +289,117 @@ impl SegmentWriter {
 
         Ok(self.buf)
     }
+}
+
+/// One block, encoded and compressed, before it has a place in the file.
+struct EncodedBlock {
+    /// The compressed block body, exactly as it will be written to the file.
+    body: Vec<u8>,
+    /// The block's index entry, with `file_offset` still 0: the offset is
+    /// known only once the blocks before it are in the file.
+    meta: BlockMeta,
+}
+
+/// Turns one chunk of trades (1 to `BLOCK_ROWS` rows of one symbol) into
+/// its compressed block body and index entry. It reads nothing but its
+/// arguments and writes nothing but its result, so chunks can be encoded on
+/// different threads.
+fn encode_block(
+    symbol_id: SymbolId,
+    trades: &[Trade],
+    compression: u8,
+) -> Result<EncodedBlock, Error> {
+    let n = trades.len();
+    assert!(n > 0, "encode_block called with an empty slice");
+
+    // ── Domain-encode each column ────────────────────────────────────────
+
+    // Timestamp column (delta-of-delta)
+    let ts_vals: Vec<i64> = trades.iter().map(|t| t.ts).collect();
+    let mut ts_bytes = Vec::new();
+    dod::encode(&ts_vals, &mut ts_bytes);
+
+    // Price column (delta + zigzag on mantissas)
+    let prices: Vec<crate::dz::Decimal64> = trades.iter().map(|t| t.price).collect();
+    let mut price_bytes = Vec::new();
+    dz::encode(&prices, &mut price_bytes);
+
+    // Size column (plain varint)
+    let sizes: Vec<u64> = trades.iter().map(|t| t.size).collect();
+    let mut size_bytes = Vec::new();
+    size_col::encode(&sizes, &mut size_bytes);
+
+    // Side column (run-length)
+    let sides: Vec<u8> = trades.iter().map(|t| t.side.as_u8()).collect();
+    let mut side_bytes = Vec::new();
+    rle::encode(&sides, &mut side_bytes);
+
+    // trade_id column (plain varint — ids are large but delta-incompressible)
+    let trade_ids: Vec<u64> = trades.iter().map(|t| t.trade_id).collect();
+    let mut trade_id_bytes = Vec::new();
+    size_col::encode(&trade_ids, &mut trade_id_bytes);
+
+    // ── Assemble domain-encoded block body ───────────────────────────────
+    //
+    // Format: for each column: [len: u32 LE][column bytes]
+    // Columns in order: ts, price, size, side, trade_id.
+    let mut domain_body = Vec::new();
+    for col in &[
+        &ts_bytes,
+        &price_bytes,
+        &size_bytes,
+        &side_bytes,
+        &trade_id_bytes,
+    ] {
+        domain_body.extend_from_slice(&(col.len() as u32).to_le_bytes());
+        domain_body.extend_from_slice(col);
+    }
+
+    // ── Outer compression ────────────────────────────────────────────────
+    let mut compressed_body = Vec::new();
+    let actual_compression = compress::compress(&domain_body, compression, &mut compressed_body)?;
+
+    // ── CRC32c of the compressed block body ──────────────────────────────
+    let mut h = Crc32Hasher::new();
+    h.update(&compressed_body);
+    let crc = h.finalize();
+
+    // ── Zone-map stats ───────────────────────────────────────────────────
+    // ts_vals is non-empty (assert above); fold is infallible.
+    let min_ts = ts_vals.iter().copied().fold(i64::MAX, i64::min);
+    let max_ts = ts_vals.iter().copied().fold(i64::MIN, i64::max);
+
+    // Price zone map uses the common exponent determined during encode.
+    // We read that exponent back from the encoded price header (byte[1]).
+    // If the fallback path was used, exponent is 0 (a safe default for pruning).
+    let block_exponent = if price_bytes.is_empty() {
+        0i8
+    } else {
+        price_bytes[1] as i8
+    };
+    let min_price = prices.iter().map(|p| p.mantissa).min().unwrap_or(0);
+    let max_price = prices.iter().map(|p| p.mantissa).max().unwrap_or(0);
+
+    // ── Block metadata, except where the block will sit in the file ──────
+    let byte_len = compressed_body.len() as u32;
+    let meta = BlockMeta {
+        symbol_id,
+        row_count: n as u32,
+        min_ts,
+        max_ts,
+        min_price,
+        max_price,
+        exponent: block_exponent,
+        file_offset: 0, // set by `SegmentWriter::append_block`
+        byte_len,
+        crc32c: crc,
+        encoding_flags: actual_compression as u16,
+    };
+
+    Ok(EncodedBlock {
+        body: compressed_body,
+        meta,
+    })
 }
 
 // ── Segment reader ─────────────────────────────────────────────────────────────
@@ -966,6 +1021,37 @@ mod tests {
         let reader = SegmentReader::open(bytes).unwrap();
         assert!(reader.block_index.is_empty());
         assert!(reader.symbol_dict.is_empty());
+    }
+
+    // ── Parallel block encoding ──────────────────────────────────────────────
+
+    /// Symbol 1 spans three full blocks and a short one, symbol 2 is one
+    /// short block, and symbol 3 has no trades, written on `threads` threads.
+    fn segment_on_threads(compression: u8, threads: usize) -> Vec<u8> {
+        let mut writer = SegmentWriter::new(1_700_000_000, compression).with_threads(threads);
+        writer
+            .add_trades(1, &varied_trades(1, 3 * BLOCK_ROWS + 1_234))
+            .unwrap();
+        writer.add_trades(2, &varied_trades(2, 300)).unwrap();
+        writer.add_trades(3, &[]).unwrap();
+        writer
+            .finish(&make_dict(&[(1, "A"), (2, "B"), (3, "C")]))
+            .unwrap()
+    }
+
+    #[test]
+    fn file_is_byte_identical_for_any_thread_count() {
+        for compression in [COMPRESS_NONE, COMPRESS_ZSTD3] {
+            let one_thread = segment_on_threads(compression, 1);
+            let reader = SegmentReader::open(one_thread.clone()).unwrap();
+            assert_eq!(reader.block_index.len(), 5);
+            for threads in [2, 3, 8] {
+                assert!(
+                    segment_on_threads(compression, threads) == one_thread,
+                    "{threads} threads, compression {compression}: file differs from 1 thread"
+                );
+            }
+        }
     }
 
     // ── read_block / RawBlock ────────────────────────────────────────────────

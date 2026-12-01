@@ -194,7 +194,7 @@ fn bench_columns(c: &mut Criterion) {
 fn bench_block(c: &mut Criterion) {
     let enc = encode_columns(&synthetic_columns(N));
 
-    // Same layout as `SegmentWriter::write_block`: each column as
+    // Same layout as `segment::encode_block`: each column as
     // [len: u32 LE][bytes], in the order ts, price, size, side, trade_id.
     let mut body = Vec::new();
     for col in [&enc.ts, &enc.price, &enc.size, &enc.side, &enc.trade_id] {
