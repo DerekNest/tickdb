@@ -329,3 +329,31 @@ against 4.0 / 4.0, top 10 5.2 / 5.2 / 5.1 against 5.1 / 5.3. Nothing outside
 the 3% build-to-build noise seen in entry 3, so by the plan's rule it was
 reverted. The hot code is already inside the `format` and `query` crates
 where the compiler can inline it without LTO.
+
+## 8. Flush: encode and compress blocks on several threads — kept (`b7e40b1`)
+
+**What changed.** Writing a segment used to encode and zstd-compress its
+blocks one after another. `write_block` is now two steps: `encode_block`, a
+pure function from one chunk of trades to its compressed bytes and stats, and
+`append_block`, which adds the bytes to the file and records the offset.
+`add_trades` runs the first step for all chunks on several threads (the same
+ordered parallel map the queries use, moved down into the `format` crate)
+and then appends the results in order on one thread.
+
+**Why it is faster.** Flush was about 128 ms of a 300 ms ingest, and 96 ms of
+that was encoding and compressing 31 blocks that don't depend on each other.
+
+**Why the file is byte-identical.** Threads only produce each block's bytes.
+The order of blocks in the file and each block's offset are still decided by
+one thread, in the original order. A test writes the same input at 1, 2, 3
+and 8 threads and compares the files byte for byte; the benchmark segment
+equals the old one from byte 16 on (bytes 8–15 are the creation time).
+
+| ingest, 2,000,000 rows | before | after | DuckDB CSV load | DuckDB load + Parquet write |
+|---|---|---|---|---|
+| time, ms | 302 / 303 | 241 / 231 | 90 / 110 | 130 / 150 |
+| rows/s | 6.6M | 8.3M / 8.7M | 22.5M / 18.8M | 15.6M / 13.0M |
+
+About 22% faster. Queries unchanged (OHLCV 6.8, VWAP 4.0, top 10 5.1–5.2 ms
+warm). Gate: 233 passed, 0 failed, 3 ignored. Flush and compaction now use
+every core while they run.
