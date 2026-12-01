@@ -492,8 +492,8 @@ impl SegmentReader {
 
         // ── Decompress ───────────────────────────────────────────────────────
         let compression_flag = (meta.encoding_flags & 0x03) as u8;
-        let mut body = Vec::new();
-        compress::decompress(compressed, compression_flag, &mut body)?;
+        let body =
+            compress::decompress(compressed, compression_flag, max_body_len(meta.row_count))?;
 
         // ── Find the length-prefixed column sections ─────────────────────────
         let mut pos = 0usize;
@@ -606,6 +606,40 @@ impl RawBlock {
             trade_id: self.decode_trade_id()?,
         })
     }
+}
+
+// ── Largest possible block body ───────────────────────────────────────────────
+
+/// The most bytes a decompressed block body with `row_count` rows can hold
+/// when this writer produced it. The reader reserves exactly this much
+/// before decompressing, and refuses (`Error::Zstd`) a frame that would
+/// produce more, so a corrupt or hostile block cannot make it allocate more.
+///
+/// A varint is at most 10 bytes (a u64 needs ⌈64/7⌉ = 10 groups of 7 bits),
+/// so per row at most:
+///
+/// ```text
+/// ts        10  (8 raw bytes for the first row, then one varint per row)
+/// price     10  (2 header bytes + 8 raw bytes for the first row, then one varint per row)
+/// size      10  (one varint per row)
+/// side       2  (worst case every run has length 1: 1 value byte + 1 varint byte)
+/// trade_id  10  (one varint per row)
+///           --
+///           42 bytes per row, plus 5 × 4 = 20 bytes of section lengths.
+/// ```
+///
+/// (A run of r ≥ 1 rows costs 1 + varint_len(r) ≤ 2r bytes, so runs longer
+/// than 1 only make the side column smaller.)
+///
+/// The writer never puts more than `BLOCK_ROWS` rows in a block, so a larger
+/// `row_count` can only come from a corrupt file; it is capped at
+/// `BLOCK_ROWS` here, which caps the allocation at 42 × 65,536 + 20 bytes
+/// (about 2.75 MB) whatever the footer says.
+fn max_body_len(row_count: u32) -> usize {
+    const MAX_BYTES_PER_ROW: usize = 10 + 10 + 10 + 2 + 10;
+    const SECTION_LENGTHS: usize = 5 * 4;
+    let rows = (row_count as usize).min(BLOCK_ROWS);
+    MAX_BYTES_PER_ROW * rows + SECTION_LENGTHS
 }
 
 // ── Footer decode helper ──────────────────────────────────────────────────────
@@ -957,9 +991,16 @@ mod tests {
                 computed,
             });
         }
+        // The old streaming decompress, kept here so the reference does not
+        // share the one-shot path it is checking.
         let compression_flag = (meta.encoding_flags & 0x03) as u8;
-        let mut domain_body = Vec::new();
-        compress::decompress(compressed, compression_flag, &mut domain_body)?;
+        let domain_body = match compression_flag {
+            COMPRESS_NONE => compressed.to_vec(),
+            COMPRESS_ZSTD3 => {
+                zstd::decode_all(compressed).map_err(|e| Error::Zstd(e.to_string()))?
+            }
+            other => return Err(Error::UnknownCompression(other)),
+        };
 
         let n = meta.row_count as usize;
         let mut pos = 0usize;
@@ -1142,6 +1183,139 @@ mod tests {
             reader.read_block(meta),
             Err(Error::Crc32Mismatch { .. })
         ));
+    }
+
+    // ── max_body_len ─────────────────────────────────────────────────────────
+
+    /// A full block built so every column takes its largest encoding: every
+    /// varint is 9 or 10 bytes and every side run has length 1.
+    fn worst_case_trades(n: usize) -> Vec<Trade> {
+        (0..n)
+            .map(|i| {
+                let big = if i % 2 == 0 { 0 } else { 1i64 << 62 };
+                Trade {
+                    symbol: 1,
+                    ts: big,
+                    price: Decimal64 {
+                        mantissa: big,
+                        exponent: -2,
+                    },
+                    size: u64::MAX,
+                    side: if i % 2 == 0 { Side::Buy } else { Side::Sell },
+                    trade_id: u64::MAX,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn max_body_len_covers_worst_case_block() {
+        for n in [1, 2, 3, 1000, BLOCK_ROWS] {
+            let trades = worst_case_trades(n);
+            for compression in [COMPRESS_NONE, COMPRESS_ZSTD3] {
+                let mut writer = SegmentWriter::new(0, compression);
+                writer.add_trades(1, &trades).unwrap();
+                let reader =
+                    SegmentReader::open(writer.finish(&make_dict(&[(1, "W")])).unwrap()).unwrap();
+                let meta = &reader.block_index[0];
+                let raw = reader.read_block(meta).unwrap();
+                assert!(raw.body.len() <= max_body_len(meta.row_count));
+                // Within 3 bytes per row of the bound, so it is not loose.
+                assert!(raw.body.len() + 3 * n >= max_body_len(meta.row_count));
+                assert_same_batch(
+                    &old_decode_block(&reader, meta).unwrap(),
+                    &raw.decode_all().unwrap(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn max_body_len_caps_at_block_rows() {
+        assert_eq!(max_body_len(0), 20);
+        assert_eq!(max_body_len(1), 62);
+        assert_eq!(max_body_len(BLOCK_ROWS as u32), 42 * BLOCK_ROWS + 20);
+        assert_eq!(max_body_len(u32::MAX), max_body_len(BLOCK_ROWS as u32));
+    }
+
+    /// A one-block segment whose block is `compressed` as stored, with a
+    /// correct CRC, claiming `row_count` rows.
+    fn segment_with_raw_block(compressed: &[u8], row_count: u32, flag: u8) -> SegmentReader {
+        let mut file = Vec::new();
+        write_header(&mut file, 0, 0).unwrap();
+        let mut h = Crc32Hasher::new();
+        h.update(compressed);
+        let meta = BlockMeta {
+            symbol_id: 1,
+            row_count,
+            min_ts: 0,
+            max_ts: 0,
+            min_price: 0,
+            max_price: 0,
+            exponent: 0,
+            file_offset: file.len() as u64,
+            byte_len: compressed.len() as u32,
+            crc32c: h.finalize(),
+            encoding_flags: flag as u16,
+        };
+        file.extend_from_slice(compressed);
+
+        let mut footer = Vec::new();
+        footer.extend_from_slice(&0u32.to_le_bytes()); // no symbol names
+        footer.extend_from_slice(&1u32.to_le_bytes());
+        meta.write(&mut footer);
+        let mut h = Crc32Hasher::new();
+        h.update(&footer);
+        let footer_crc = h.finalize();
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+        file.extend_from_slice(&footer_crc.to_le_bytes());
+        file.extend_from_slice(MAGIC);
+        SegmentReader::open(file).unwrap()
+    }
+
+    #[test]
+    fn oversized_zstd_block_is_refused() {
+        // 1 MB of zeros compresses to a few hundred bytes. With a valid CRC
+        // and a footer claiming 10 rows, the reader may reserve only
+        // max_body_len(10) = 440 bytes, so it must refuse the frame.
+        let compressed = zstd::encode_all(&vec![0u8; 1 << 20][..], 3).unwrap();
+        let reader = segment_with_raw_block(&compressed, 10, COMPRESS_ZSTD3);
+        let meta = &reader.block_index[0];
+        assert!(matches!(reader.read_block(meta), Err(Error::Zstd(_))));
+    }
+
+    #[test]
+    fn corrupt_zstd_block_with_valid_crc_is_an_error() {
+        let trades = varied_trades(1, 5_000);
+        let mut body = Vec::new();
+        {
+            let mut writer = SegmentWriter::new(0, COMPRESS_NONE);
+            writer.add_trades(1, &trades).unwrap();
+            let reader = SegmentReader::open(writer.finish(&BTreeMap::new()).unwrap()).unwrap();
+            body.extend_from_slice(&reader.read_block(&reader.block_index[0]).unwrap().body);
+        }
+        let good = zstd::encode_all(&body[..], 3).unwrap();
+        // Truncated frames and garbage, each with a matching CRC.
+        for bad in [
+            good[..good.len() / 2].to_vec(),
+            good[..good.len() - 1].to_vec(),
+            b"definitely not zstd".to_vec(),
+        ] {
+            let reader = segment_with_raw_block(&bad, 5_000, COMPRESS_ZSTD3);
+            assert!(matches!(
+                reader.read_block(&reader.block_index[0]),
+                Err(Error::Zstd(_))
+            ));
+        }
+        // The intact frame reads back the same columns.
+        let reader = segment_with_raw_block(&good, 5_000, COMPRESS_ZSTD3);
+        let batch = reader
+            .read_block(&reader.block_index[0])
+            .unwrap()
+            .decode_all()
+            .unwrap();
+        assert_eq!(batch.ts, trades.iter().map(|t| t.ts).collect::<Vec<_>>());
     }
 
     use proptest::prelude::*;
