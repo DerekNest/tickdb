@@ -19,6 +19,14 @@ to_timestamp bucketing) and a tuned one (arg_min/arg_max over integer
 buckets, `*_tuned`). The tuned result is asserted equal to the published
 one (relative tolerance 1e-9) before any warm timing.
 
+DuckDB results are materialized as Arrow tables (`to_arrow_table()`), not
+Python objects. `.fetchall()` converts every cell into a Python object inside
+the timed region (33k bars x 7 columns for OHLCV), which the Rust side being
+compared against never pays: it only builds a Vec. The Arrow table keeps the
+result columnar, so it is the fair headline number. The `*_warm_fetchall`
+lines re-time the same queries with `.fetchall()` (`.fetchone()` for VWAP) as
+a footnote showing the cost of Python-object conversion.
+
 Env vars: BENCH_REPS (warm repetitions), DUCKDB_THREADS (SET threads on the
 query connection; the value in effect is printed).
 
@@ -33,6 +41,12 @@ import statistics
 
 import duckdb
 import polars as pl
+
+try:
+    import pyarrow as pa
+except ImportError:
+    sys.exit("pyarrow is required (DuckDB results are materialized as Arrow "
+             "tables): pip install pyarrow")
 
 
 def human_bytes(n):
@@ -66,7 +80,13 @@ VWAP_SQL = "SELECT sum(price * size) / sum(size) FROM trades"
 TOP10_SQL = "SELECT trade_id, size FROM trades ORDER BY size DESC LIMIT 10"
 
 
-def report_warm(name, fn, reps, n_rows):
+def arrow_query(con, sql):
+    """Execute sql and materialize the result as an Arrow table, with no
+    Python-object conversion."""
+    return con.execute(sql).to_arrow_table()
+
+
+def report_warm(name, fn, reps, n_rows, suffix="_warm"):
     """Run fn() reps more times; print median/min/max like query_only does."""
     if reps <= 0:
         return
@@ -76,7 +96,7 @@ def report_warm(name, fn, reps, n_rows):
         fn()
         times.append(time.perf_counter() - t0)
     med = statistics.median(times)
-    print(f"{name}_warm: median {med:.4f}s min {min(times):.4f}s max {max(times):.4f}s "
+    print(f"{name}{suffix}: median {med:.4f}s min {min(times):.4f}s max {max(times):.4f}s "
           f"(n={reps}, {n_rows / med:.0f} rows/sec at median)")
 
 
@@ -104,6 +124,7 @@ def main():
     print(f"rows: {n_rows}")
     print(f"duckdb_version: {duckdb.__version__}")
     print(f"polars_version: {pl.__version__}")
+    print(f"pyarrow_version: {pa.__version__}")
     print()
 
     # ── DuckDB: load CSV, write Parquet, measure both ──────────────────────
@@ -155,31 +176,36 @@ def run_queries(parquet_path, n_rows, reps):
         con2.execute(f"SET threads={int(threads_env)}")
     threads_in_effect = con2.execute("SELECT current_setting('threads')").fetchone()[0]
     print(f"duckdb_threads: {threads_in_effect}")
+    print("duckdb_result_format: arrow")
     print()
 
     # ── Query: OHLCV 1-minute bars ──────────────────────────────────────────
     t0 = time.perf_counter()
-    bars = con2.execute(OHLCV_PUBLISHED_SQL).fetchall()
+    bars_tbl = arrow_query(con2, OHLCV_PUBLISHED_SQL)
     elapsed = time.perf_counter() - t0
-    print(f"duckdb_query_ohlcv_1min: {elapsed:.4f}s ({len(bars)} bars, {n_rows / elapsed:.0f} rows/sec)")
+    print(f"duckdb_query_ohlcv_1min: {elapsed:.4f}s ({bars_tbl.num_rows} bars, {n_rows / elapsed:.0f} rows/sec)")
 
     # ── Query: VWAP over full range ─────────────────────────────────────────
     t0 = time.perf_counter()
-    vwap = con2.execute(VWAP_SQL).fetchone()[0]
+    vwap_tbl = arrow_query(con2, VWAP_SQL)
     elapsed = time.perf_counter() - t0
+    vwap = vwap_tbl.column(0)[0].as_py()
     print(f"duckdb_query_vwap_full_range: {elapsed:.4f}s (result={vwap}, {n_rows / elapsed:.0f} rows/sec)")
 
     # ── Query: Top-10 by volume (size) ──────────────────────────────────────
     t0 = time.perf_counter()
-    top = con2.execute(TOP10_SQL).fetchall()
+    top_tbl = arrow_query(con2, TOP10_SQL)
     elapsed = time.perf_counter() - t0
-    print(f"duckdb_query_top10_by_volume: {elapsed:.4f}s ({len(top)} results, {n_rows / elapsed:.0f} rows/sec)")
+    print(f"duckdb_query_top10_by_volume: {elapsed:.4f}s ({top_tbl.num_rows} results, {n_rows / elapsed:.0f} rows/sec)")
 
     # ── Query: OHLCV 1-minute bars, tuned SQL (arg_min/arg_max, integer buckets) ──
     t0 = time.perf_counter()
-    bars_tuned = con2.execute(OHLCV_TUNED_SQL).fetchall()
+    bars_tuned_tbl = arrow_query(con2, OHLCV_TUNED_SQL)
     elapsed = time.perf_counter() - t0
-    print(f"duckdb_query_ohlcv_1min_tuned: {elapsed:.4f}s ({len(bars_tuned)} bars, {n_rows / elapsed:.0f} rows/sec)")
+    print(f"duckdb_query_ohlcv_1min_tuned: {elapsed:.4f}s ({bars_tuned_tbl.num_rows} bars, {n_rows / elapsed:.0f} rows/sec)")
+    # Untimed: Python rows for the equality check only.
+    bars = con2.execute(OHLCV_PUBLISHED_SQL).fetchall()
+    bars_tuned = con2.execute(OHLCV_TUNED_SQL).fetchall()
     ok, why = bars_equal(bars, bars_tuned)
     if not ok:
         print(f"ERROR: tuned OHLCV result differs from published OHLCV: {why}", file=sys.stderr)
@@ -202,10 +228,17 @@ def run_queries(parquet_path, n_rows, reps):
     print()
 
     # ── Warm repetitions (same connection / same call pattern as first runs) ──
-    report_warm("duckdb_query_ohlcv_1min", lambda: con2.execute(OHLCV_PUBLISHED_SQL).fetchall(), reps, n_rows)
-    report_warm("duckdb_query_ohlcv_1min_tuned", lambda: con2.execute(OHLCV_TUNED_SQL).fetchall(), reps, n_rows)
-    report_warm("duckdb_query_vwap_full_range", lambda: con2.execute(VWAP_SQL).fetchone(), reps, n_rows)
-    report_warm("duckdb_query_top10_by_volume", lambda: con2.execute(TOP10_SQL).fetchall(), reps, n_rows)
+    report_warm("duckdb_query_ohlcv_1min", lambda: arrow_query(con2, OHLCV_PUBLISHED_SQL), reps, n_rows)
+    report_warm("duckdb_query_ohlcv_1min_tuned", lambda: arrow_query(con2, OHLCV_TUNED_SQL), reps, n_rows)
+    report_warm("duckdb_query_vwap_full_range", lambda: arrow_query(con2, VWAP_SQL), reps, n_rows)
+    report_warm("duckdb_query_top10_by_volume", lambda: arrow_query(con2, TOP10_SQL), reps, n_rows)
+
+    # Footnote: same queries with Python-object conversion in the timed region.
+    fa = "_warm_fetchall"
+    report_warm("duckdb_query_ohlcv_1min", lambda: con2.execute(OHLCV_PUBLISHED_SQL).fetchall(), reps, n_rows, fa)
+    report_warm("duckdb_query_ohlcv_1min_tuned", lambda: con2.execute(OHLCV_TUNED_SQL).fetchall(), reps, n_rows, fa)
+    report_warm("duckdb_query_vwap_full_range", lambda: con2.execute(VWAP_SQL).fetchone(), reps, n_rows, fa)
+    report_warm("duckdb_query_top10_by_volume", lambda: con2.execute(TOP10_SQL).fetchall(), reps, n_rows, fa)
 
     def polars_vwap():
         lf = pl.scan_parquet(parquet_path)
