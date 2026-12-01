@@ -4,9 +4,23 @@ DuckDB / Parquet / Polars comparison for tickdb's benchmark suite (§5).
 
 Runs the same three query shapes as bench/run_tickdb_bench (OHLCV 1-min
 bars, VWAP over the full range, top-10 by volume) against the identical
-synthetic dataset, measuring in-process query latency the same way — no
-network, no serialization overhead on either side, so the numbers are
-directly comparable.
+dataset, measuring in-process query latency the same way — no network, no
+serialization overhead on either side, so the numbers are directly
+comparable.
+
+Each query is reported two ways:
+  * first execution (`duckdb_query_*`, `polars_query_*`): the first run in a
+    fresh process / fresh connection, including start-up and warm-up costs.
+  * warm (`*_warm`): median/min/max of BENCH_REPS further runs (default 10,
+    0 skips) on the same connection, same call pattern as the first run.
+
+DuckDB's OHLCV runs two ways: the as-published SQL (first()/last() ORDER BY,
+to_timestamp bucketing) and a tuned one (arg_min/arg_max over integer
+buckets, `*_tuned`). The tuned result is asserted equal to the published
+one (relative tolerance 1e-9) before any warm timing.
+
+Env vars: BENCH_REPS (warm repetitions), DUCKDB_THREADS (SET threads on the
+query connection; the value in effect is printed).
 
 Usage:
     python3 bench/compare_duckdb_parquet.py /path/to/binance_aggtrades.csv
@@ -14,6 +28,8 @@ Usage:
 import sys
 import time
 import os
+import math
+import statistics
 
 import duckdb
 import polars as pl
@@ -27,16 +43,67 @@ def human_bytes(n):
     return f"{n:.1f}TB"
 
 
+OHLCV_PUBLISHED_SQL = """
+        SELECT
+            time_bucket(INTERVAL '1 minute', to_timestamp(ts_ns / 1e9)) AS bucket,
+            first(price ORDER BY ts_ns) AS open,
+            max(price) AS high,
+            min(price) AS low,
+            last(price ORDER BY ts_ns) AS close,
+            sum(size) AS volume,
+            count(*) AS trade_count
+        FROM trades
+        GROUP BY bucket
+        ORDER BY bucket
+    """
+OHLCV_TUNED_SQL = """
+        SELECT ts_ns // 60000000000 AS bucket,
+               arg_min(price, ts_ns) AS open, max(price) AS high, min(price) AS low,
+               arg_max(price, ts_ns) AS close, sum(size) AS volume, count(*) AS trade_count
+        FROM trades GROUP BY bucket ORDER BY bucket
+    """
+VWAP_SQL = "SELECT sum(price * size) / sum(size) FROM trades"
+TOP10_SQL = "SELECT trade_id, size FROM trades ORDER BY size DESC LIMIT 10"
+
+
+def report_warm(name, fn, reps, n_rows):
+    """Run fn() reps more times; print median/min/max like query_only does."""
+    if reps <= 0:
+        return
+    times = []
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        fn()
+        times.append(time.perf_counter() - t0)
+    med = statistics.median(times)
+    print(f"{name}_warm: median {med:.4f}s min {min(times):.4f}s max {max(times):.4f}s "
+          f"(n={reps}, {n_rows / med:.0f} rows/sec at median)")
+
+
+def bars_equal(a, b):
+    """Same bar count and same (open, high, low, close, volume, trade_count)."""
+    if len(a) != len(b):
+        return False, f"bar count differs: {len(a)} vs {len(b)}"
+    for i, (ra, rb) in enumerate(zip(a, b)):
+        for j, (x, y) in enumerate(zip(ra[1:], rb[1:])):
+            if not math.isclose(x, y, rel_tol=1e-9, abs_tol=0.0):
+                return False, f"bar {i} column {j + 1} differs: {x!r} vs {y!r}"
+    return True, ""
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: compare_duckdb_parquet.py <csv_path>", file=sys.stderr)
         sys.exit(1)
 
     csv_path = sys.argv[1]
+    reps = int(os.environ.get("BENCH_REPS", "10"))
     n_rows = sum(1 for _ in open(csv_path)) - 1  # minus header
     print(f"# DuckDB / Parquet / Polars comparison")
     print(f"csv: {csv_path}")
     print(f"rows: {n_rows}")
+    print(f"duckdb_version: {duckdb.__version__}")
+    print(f"polars_version: {pl.__version__}")
     print()
 
     # ── DuckDB: load CSV, write Parquet, measure both ──────────────────────
@@ -63,46 +130,60 @@ def main():
     parquet_size = os.path.getsize(parquet_path)
     bytes_per_trade = parquet_size / n_rows
     print(f"duckdb_parquet_write: {parquet_write_elapsed:.2f}s")
+    both = load_elapsed + parquet_write_elapsed
+    print(f"duckdb_csv_load_plus_parquet_write: {both:.2f}s ({n_rows / both:.0f} rows/sec)")
     print(f"parquet_on_disk_bytes: {parquet_size} ({human_bytes(parquet_size)})")
     print(f"parquet_bytes_per_trade: {bytes_per_trade:.2f}")
     print()
 
+    try:
+        run_queries(parquet_path, n_rows, reps)
+    finally:
+        if os.path.exists(parquet_path):
+            os.remove(parquet_path)
+
+
+def run_queries(parquet_path, n_rows, reps):
     # Re-open fresh against the Parquet file for query timing, so DuckDB's
     # query path (not an in-memory table already warm from the load above)
     # is what gets measured — the fairer comparison to tickdb's on-disk
     # mmap'd segment reads.
     con2 = duckdb.connect(":memory:")
     con2.execute(f"CREATE VIEW trades AS SELECT * FROM read_parquet('{parquet_path}')")
+    threads_env = os.environ.get("DUCKDB_THREADS")
+    if threads_env:
+        con2.execute(f"SET threads={int(threads_env)}")
+    threads_in_effect = con2.execute("SELECT current_setting('threads')").fetchone()[0]
+    print(f"duckdb_threads: {threads_in_effect}")
+    print()
 
     # ── Query: OHLCV 1-minute bars ──────────────────────────────────────────
     t0 = time.perf_counter()
-    bars = con2.execute("""
-        SELECT
-            time_bucket(INTERVAL '1 minute', to_timestamp(ts_ns / 1e9)) AS bucket,
-            first(price ORDER BY ts_ns) AS open,
-            max(price) AS high,
-            min(price) AS low,
-            last(price ORDER BY ts_ns) AS close,
-            sum(size) AS volume,
-            count(*) AS trade_count
-        FROM trades
-        GROUP BY bucket
-        ORDER BY bucket
-    """).fetchall()
+    bars = con2.execute(OHLCV_PUBLISHED_SQL).fetchall()
     elapsed = time.perf_counter() - t0
     print(f"duckdb_query_ohlcv_1min: {elapsed:.4f}s ({len(bars)} bars, {n_rows / elapsed:.0f} rows/sec)")
 
     # ── Query: VWAP over full range ─────────────────────────────────────────
     t0 = time.perf_counter()
-    vwap = con2.execute("SELECT sum(price * size) / sum(size) FROM trades").fetchone()[0]
+    vwap = con2.execute(VWAP_SQL).fetchone()[0]
     elapsed = time.perf_counter() - t0
     print(f"duckdb_query_vwap_full_range: {elapsed:.4f}s (result={vwap}, {n_rows / elapsed:.0f} rows/sec)")
 
     # ── Query: Top-10 by volume (size) ──────────────────────────────────────
     t0 = time.perf_counter()
-    top = con2.execute("SELECT trade_id, size FROM trades ORDER BY size DESC LIMIT 10").fetchall()
+    top = con2.execute(TOP10_SQL).fetchall()
     elapsed = time.perf_counter() - t0
     print(f"duckdb_query_top10_by_volume: {elapsed:.4f}s ({len(top)} results, {n_rows / elapsed:.0f} rows/sec)")
+
+    # ── Query: OHLCV 1-minute bars, tuned SQL (arg_min/arg_max, integer buckets) ──
+    t0 = time.perf_counter()
+    bars_tuned = con2.execute(OHLCV_TUNED_SQL).fetchall()
+    elapsed = time.perf_counter() - t0
+    print(f"duckdb_query_ohlcv_1min_tuned: {elapsed:.4f}s ({len(bars_tuned)} bars, {n_rows / elapsed:.0f} rows/sec)")
+    ok, why = bars_equal(bars, bars_tuned)
+    if not ok:
+        print(f"ERROR: tuned OHLCV result differs from published OHLCV: {why}", file=sys.stderr)
+        sys.exit(1)
     print()
 
     # ── Polars (lazy, scanning the same Parquet file) ───────────────────────
@@ -118,8 +199,24 @@ def main():
     vwap_result = vwap_pl["pv"][0] / vwap_pl["v"][0]
     elapsed = time.perf_counter() - t0
     print(f"polars_query_vwap_full_range: {elapsed:.4f}s (result={vwap_result}, {n_rows / elapsed:.0f} rows/sec)")
+    print()
 
-    os.remove(parquet_path)
+    # ── Warm repetitions (same connection / same call pattern as first runs) ──
+    report_warm("duckdb_query_ohlcv_1min", lambda: con2.execute(OHLCV_PUBLISHED_SQL).fetchall(), reps, n_rows)
+    report_warm("duckdb_query_ohlcv_1min_tuned", lambda: con2.execute(OHLCV_TUNED_SQL).fetchall(), reps, n_rows)
+    report_warm("duckdb_query_vwap_full_range", lambda: con2.execute(VWAP_SQL).fetchone(), reps, n_rows)
+    report_warm("duckdb_query_top10_by_volume", lambda: con2.execute(TOP10_SQL).fetchall(), reps, n_rows)
+
+    def polars_vwap():
+        lf = pl.scan_parquet(parquet_path)
+        r = lf.select(
+            (pl.col("price") * pl.col("size")).sum().alias("pv"),
+            pl.col("size").sum().alias("v"),
+        ).collect()
+        return r["pv"][0] / r["v"][0]
+
+    report_warm("polars_query_vwap_full_range", polars_vwap, reps, n_rows)
+
 
 
 if __name__ == "__main__":
