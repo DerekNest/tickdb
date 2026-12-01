@@ -7,7 +7,7 @@ pub mod wal;
 
 mod error;
 pub use compaction::COMPACTION_TRIGGER;
-pub use engine::{Engine, ScanChunk};
+pub use engine::{Engine, ScanChunk, ScanUnit};
 pub use error::Error;
 pub use wal::FsyncPolicy;
 

@@ -16,10 +16,10 @@
 use format::types::SymbolId;
 use storage::Engine;
 
-use crate::agg::{ohlcv_chunks, top_n_by_volume_chunks, vwap_chunks, Bar, TopNEntry};
+use crate::agg::{ohlcv_units, top_n_by_volume_units, vwap_units, Bar, TopNEntry};
 use crate::asof::{asof_join, AsOfRow, FlatTrade};
 use crate::error::Error;
-use crate::scan::{collect_all, BlockScan};
+use crate::scan::collect_all;
 
 // ── Interval ──────────────────────────────────────────────────────────────────
 
@@ -54,13 +54,16 @@ impl Interval {
 pub struct ScanBuilder<'e> {
     engine: &'e Engine,
     symbol: String,
+    /// How many threads the aggregation queries may use (see `Db`).
+    threads: usize,
 }
 
 impl<'e> ScanBuilder<'e> {
-    pub fn new(engine: &'e Engine, symbol: impl Into<String>) -> Self {
+    pub fn new(engine: &'e Engine, symbol: impl Into<String>, threads: usize) -> Self {
         ScanBuilder {
             engine,
             symbol: symbol.into(),
+            threads,
         }
     }
 
@@ -69,6 +72,7 @@ impl<'e> ScanBuilder<'e> {
         RangeBuilder {
             engine: self.engine,
             symbol: self.symbol,
+            threads: self.threads,
             ts_start,
             ts_end,
         }
@@ -80,6 +84,7 @@ impl<'e> ScanBuilder<'e> {
 pub struct RangeBuilder<'e> {
     engine: &'e Engine,
     symbol: String,
+    threads: usize,
     ts_start: i64,
     ts_end: i64,
 }
@@ -102,15 +107,26 @@ impl<'e> RangeBuilder<'e> {
     /// Computes VWAP over the full range.
     pub fn vwap(self) -> Result<Option<f64>, Error> {
         let symbol_id = self.resolve_symbol()?;
-        let chunks = BlockScan::new(self.engine, symbol_id, self.ts_start, self.ts_end);
-        vwap_chunks(chunks, symbol_id, self.ts_start, self.ts_end)
+        let units = self
+            .engine
+            .scan_units(symbol_id, self.ts_start, self.ts_end);
+        vwap_units(&units, self.threads, symbol_id, self.ts_start, self.ts_end)
     }
 
     /// Returns the top N trades by volume.
     pub fn top_n(self, n: usize) -> Result<Vec<TopNEntry>, Error> {
         let symbol_id = self.resolve_symbol()?;
-        let chunks = BlockScan::new(self.engine, symbol_id, self.ts_start, self.ts_end);
-        top_n_by_volume_chunks(chunks, symbol_id, self.ts_start, self.ts_end, n)
+        let units = self
+            .engine
+            .scan_units(symbol_id, self.ts_start, self.ts_end);
+        top_n_by_volume_units(
+            &units,
+            self.threads,
+            symbol_id,
+            self.ts_start,
+            self.ts_end,
+            n,
+        )
     }
 
     /// Collects all trades as a flat sorted vec of `FlatTrade`.
@@ -139,18 +155,17 @@ pub struct BarsBuilder<'e> {
 impl<'e> BarsBuilder<'e> {
     /// Executes the OHLCV resample and returns the bars.
     pub fn collect(self) -> Result<Vec<Bar>, Error> {
-        let symbol_id = self.range.resolve_symbol()?;
-        let chunks = BlockScan::new(
-            self.range.engine,
+        let range = &self.range;
+        let symbol_id = range.resolve_symbol()?;
+        let units = range
+            .engine
+            .scan_units(symbol_id, range.ts_start, range.ts_end);
+        ohlcv_units(
+            &units,
+            range.threads,
             symbol_id,
-            self.range.ts_start,
-            self.range.ts_end,
-        );
-        ohlcv_chunks(
-            chunks,
-            symbol_id,
-            self.range.ts_start,
-            self.range.ts_end,
+            range.ts_start,
+            range.ts_end,
             self.interval_ns,
         )
     }
@@ -250,18 +265,39 @@ impl<'e> AsOfBuilder<'e> {
 /// ```ignore
 /// let db = Db::new(&engine);
 /// let bars = db.scan("BTCUSDT").range(t0, t1).bars(Interval::Min1).collect()?;
+/// let vwap = Db::new(&engine).with_threads(1).scan("BTCUSDT").range(t0, t1).vwap()?;
 /// ```
+///
+/// OHLCV, VWAP and top N read and aggregate the scan's blocks on up to
+/// `threads` threads (the calling thread included). Their results are the
+/// same, bit for bit, for every thread count.
 pub struct Db<'e> {
     engine: &'e Engine,
+    threads: usize,
 }
 
 impl<'e> Db<'e> {
+    /// Uses as many threads as the machine can run at once
+    /// (`std::thread::available_parallelism`, or 1 if that is unknown).
     pub fn new(engine: &'e Engine) -> Self {
-        Db { engine }
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Db { engine, threads }
+    }
+
+    /// Uses at most `threads` threads per query; 0 is treated as 1, and 1
+    /// means everything runs on the calling thread.
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.max(1);
+        self
+    }
+
+    /// The most threads a query will use.
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 
     pub fn scan(&self, symbol: impl Into<String>) -> ScanBuilder<'_> {
-        ScanBuilder::new(self.engine, symbol)
+        ScanBuilder::new(self.engine, symbol, self.threads)
     }
 
     pub fn asof(

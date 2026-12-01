@@ -35,7 +35,15 @@ fn main() {
     let symbol = std::env::args().nth(2).unwrap_or_else(|| "BTCUSDT".to_string());
 
     let engine = Engine::open(&data_dir, FsyncPolicy::Never).unwrap();
-    let db = Db::new(&engine);
+    // TICKDB_QUERY_THREADS=<n> caps the query threads; unset uses the
+    // library default (every core).
+    let db = match std::env::var("TICKDB_QUERY_THREADS") {
+        Ok(v) => {
+            let n: usize = v.trim().parse().expect("TICKDB_QUERY_THREADS must be a whole number");
+            Db::new(&engine).with_threads(n)
+        }
+        Err(_) => Db::new(&engine),
+    };
 
     let total_rows: u64 = engine.manifest().segments.iter().map(|s| s.row_count).sum();
     let total_bytes: u64 = engine.manifest().segments.iter()
@@ -47,6 +55,7 @@ fn main() {
     println!("rows: {total_rows}");
     println!("on_disk_bytes: {total_bytes}");
     println!("bytes_per_trade: {:.2}", total_bytes as f64 / total_rows as f64);
+    println!("tickdb_threads: {}", db.threads());
     println!();
 
     let range_start = i64::MIN;

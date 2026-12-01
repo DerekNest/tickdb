@@ -22,13 +22,17 @@
 /// `Engine` is currently single-threaded — the caller is responsible for
 /// serialising concurrent access.  The Raft integration layer in `crates/server`
 /// will hold a `Mutex<Engine>`.
+///
+/// A query may still read blocks on several threads: `scan_units` hands out
+/// only shared references to the segment readers and their block indexes,
+/// which nothing changes while the caller holds `&Engine`.
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use format::compress::COMPRESS_ZSTD3;
-use format::segment::{ColumnBatch, RawBlock, SegmentWriter};
+use format::segment::{BlockMeta, ColumnBatch, RawBlock, SegmentReader, SegmentWriter};
 use format::types::{SymbolId, Trade};
 
 use crate::error::Error;
@@ -60,6 +64,43 @@ impl ScanChunk {
         match self {
             ScanChunk::Block(block) => block.symbol_id,
             ScanChunk::Batch(batch) => batch.symbol_id,
+        }
+    }
+}
+
+/// One independent piece of a scan, not read yet (see `Engine::scan_units`).
+///
+/// Only read-only things are inside: a shared reference to a segment's
+/// reader and to one entry of its block index, or memtable rows copied out.
+/// So a list of units can be handed to several threads at once, each reading
+/// different blocks, without sharing the `Engine` itself.
+pub enum ScanUnit<'e> {
+    /// A segment block: `reader.read_block(meta)` checks and decompresses it.
+    Block {
+        reader: &'e SegmentReader,
+        meta: &'e BlockMeta,
+    },
+    /// Memtable rows, already in column form.
+    Batch(ColumnBatch),
+}
+
+impl ScanUnit<'_> {
+    pub fn symbol_id(&self) -> SymbolId {
+        match self {
+            ScanUnit::Block { meta, .. } => meta.symbol_id,
+            ScanUnit::Batch(batch) => batch.symbol_id,
+        }
+    }
+
+    /// Reads the unit: a block is checked and decompressed, a batch is
+    /// handed over as it is.
+    pub fn read(self) -> Result<ScanChunk, Error> {
+        match self {
+            ScanUnit::Block { reader, meta } => reader
+                .read_block(meta)
+                .map(ScanChunk::Block)
+                .map_err(Error::Format),
+            ScanUnit::Batch(batch) => Ok(ScanChunk::Batch(batch)),
         }
     }
 }
@@ -354,21 +395,28 @@ impl Engine {
         ts_start: i64,
         ts_end: i64,
     ) -> impl Iterator<Item = Result<ScanChunk, Error>> + '_ {
-        let seg_blocks = self.open_segments.iter().flat_map(move |seg| {
+        self.scan_units(symbol_id, ts_start, ts_end)
+            .into_iter()
+            .map(ScanUnit::read)
+    }
+
+    /// The work list behind `scan_blocks`, without reading any block: every
+    /// segment block `scan_blocks` would read, in the same order, then the
+    /// memtable's batches (copied out here, on the calling thread).
+    ///
+    /// Each unit can be read and aggregated on its own, so a query can spread
+    /// the units over several threads and combine the results in this order.
+    pub fn scan_units(&self, symbol_id: SymbolId, ts_start: i64, ts_end: i64) -> Vec<ScanUnit<'_>> {
+        let mut units: Vec<ScanUnit<'_>> = Vec::new();
+        for seg in &self.open_segments {
             let reader = &seg.reader;
-            reader
-                .blocks_for(symbol_id, ts_start, ts_end)
-                .map(move |meta| {
-                    reader
-                        .read_block(meta)
-                        .map(ScanChunk::Block)
-                        .map_err(Error::Format)
-                })
-        });
-
-        let mem_batches = self.memtable_scan(symbol_id, ts_start, ts_end);
-
-        seg_blocks.chain(mem_batches.into_iter().map(|b| Ok(ScanChunk::Batch(b))))
+            for meta in reader.blocks_for(symbol_id, ts_start, ts_end) {
+                units.push(ScanUnit::Block { reader, meta });
+            }
+        }
+        let batches = self.memtable_scan(symbol_id, ts_start, ts_end);
+        units.extend(batches.into_iter().map(ScanUnit::Batch));
+        units
     }
 
     /// Scans all trades for a symbol from the memtable (snapshot — reads current state).

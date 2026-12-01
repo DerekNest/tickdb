@@ -20,9 +20,12 @@ use crate::error::Error;
 /// guaranteed by the range scan, this is always a non-negative bucket index.
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use format::types::SymbolId;
-use storage::{ColumnBatch, ScanChunk};
+use storage::{ColumnBatch, ScanUnit};
+
+use crate::parallel::map_in_order;
 
 // ── OHLCV ─────────────────────────────────────────────────────────────────────
 
@@ -134,76 +137,58 @@ pub fn ohlcv<I>(
 where
     I: Iterator<Item = Result<ColumnBatch, Error>>,
 {
-    ohlcv_chunks(
-        batches.map(|b| b.map(ScanChunk::Batch)),
-        symbol_id,
-        range_start,
-        range_end,
-        interval_ns,
-    )
+    let spec = BarSpec::new(range_start, range_end, interval_ns)?;
+    let mut bars = BTreeMap::new();
+    for batch in batches {
+        let batch = batch?;
+        if batch.symbol_id != symbol_id {
+            continue;
+        }
+        let runs = spec.runs(
+            &batch.ts,
+            &batch.price_mantissa,
+            batch.exponent,
+            &batch.size,
+        );
+        merge_runs(&mut bars, runs);
+    }
+    // BTreeMap iterates in key order, so bars are already ts-sorted.
+    Ok(bars.into_values().collect())
 }
 
-/// `ohlcv` over the output of `Engine::scan_blocks` (see `scan::BlockScan`).
-/// Decodes ts, price and size of each segment block, never side or trade_id.
-pub fn ohlcv_chunks<I>(
-    chunks: I,
+/// `ohlcv` over the units of `Engine::scan_units`, on up to `threads`
+/// threads. Decodes ts, price and size of each segment block, never side or
+/// trade_id.
+///
+/// Each unit is turned into its list of runs (see `BarSpec::runs`) on its
+/// own, possibly on another thread. The runs are then merged into the map
+/// here, one unit after another in scan order, which is exactly the order a
+/// single loop over the units would merge them in. So the bars are the same,
+/// bit for bit, for every thread count.
+pub fn ohlcv_units(
+    units: &[ScanUnit<'_>],
+    threads: usize,
     symbol_id: SymbolId,
     range_start: i64,
     range_end: i64,
     interval_ns: i64,
-) -> Result<Vec<Bar>, Error>
-where
-    I: Iterator<Item = Result<ScanChunk, Error>>,
-{
-    if interval_ns <= 0 {
-        return Err(Error::InvalidInterval(interval_ns));
-    }
-    if range_start > range_end {
-        return Err(Error::InvalidRange {
-            start: range_start,
-            end: range_end,
-        });
-    }
+) -> Result<Vec<Bar>, Error> {
+    let spec = BarSpec::new(range_start, range_end, interval_ns)?;
+    let per_unit = map_in_order(units, threads, |unit| spec.runs_of_unit(unit, symbol_id));
 
-    let mut bars = BarBuilder {
-        bars: BTreeMap::new(),
-        range_start,
-        range_end,
-        interval_ns,
-    };
-
-    for chunk in chunks {
-        let chunk = chunk?;
-        if chunk.symbol_id() != symbol_id {
-            continue;
-        }
-        match chunk {
-            ScanChunk::Block(block) => {
-                // Every row needs its ts to find its bar, so ts is always
-                // decoded here.
-                let ts = block.decode_ts()?;
-                let price = block.decode_price_mantissa()?;
-                let size = block.decode_size()?;
-                bars.add_rows(&ts, &price, block.exponent, &size);
-            }
-            ScanChunk::Batch(batch) => {
-                bars.add_rows(
-                    &batch.ts,
-                    &batch.price_mantissa,
-                    batch.exponent,
-                    &batch.size,
-                );
-            }
-        }
+    let mut bars = BTreeMap::new();
+    for runs in per_unit {
+        // `?` stops at the first failed unit in scan order, so the error
+        // returned does not depend on which thread failed first.
+        merge_runs(&mut bars, runs?);
     }
-
-    // BTreeMap iterates in key order, so bars are already ts-sorted.
-    Ok(bars.bars.into_values().collect())
+    Ok(bars.into_values().collect())
 }
 
-/// The bars built so far, keyed by bucket start ts (see `ohlcv`).
-struct BarBuilder {
-    bars: BTreeMap<i64, Bar>,
+/// What an OHLCV query asks for: the range `[range_start, range_end)` and
+/// the bar width.
+#[derive(Clone, Copy)]
+struct BarSpec {
     range_start: i64,
     range_end: i64,
     interval_ns: i64,
@@ -217,20 +202,64 @@ struct Run {
     last_ts: i64,
 }
 
-impl BarBuilder {
-    /// Adds each row with `range_start <= ts < range_end` to its bar. The
-    /// slices are columns of the same rows.
+impl BarSpec {
+    fn new(range_start: i64, range_end: i64, interval_ns: i64) -> Result<BarSpec, Error> {
+        if interval_ns <= 0 {
+            return Err(Error::InvalidInterval(interval_ns));
+        }
+        if range_start > range_end {
+            return Err(Error::InvalidRange {
+                start: range_start,
+                end: range_end,
+            });
+        }
+        Ok(BarSpec {
+            range_start,
+            range_end,
+            interval_ns,
+        })
+    }
+
+    /// The runs of one scan unit, in row order (empty for another symbol).
+    fn runs_of_unit(&self, unit: &ScanUnit<'_>, symbol_id: SymbolId) -> Result<Vec<Bar>, Error> {
+        if unit.symbol_id() != symbol_id {
+            return Ok(Vec::new());
+        }
+        match unit {
+            ScanUnit::Block { reader, meta } => {
+                let block = reader.read_block(meta)?;
+                // Every row needs its ts to find its bar, so ts is always
+                // decoded here.
+                let ts = block.decode_ts()?;
+                let price = block.decode_price_mantissa()?;
+                let size = block.decode_size()?;
+                Ok(self.runs(&ts, &price, block.exponent, &size))
+            }
+            ScanUnit::Batch(batch) => Ok(self.runs(
+                &batch.ts,
+                &batch.price_mantissa,
+                batch.exponent,
+                &batch.size,
+            )),
+        }
+    }
+
+    /// Groups the rows with `range_start <= ts < range_end` into runs and
+    /// returns each run's bar, in row order. The slices are columns of the
+    /// same rows. Merging the returned bars into the map in this order
+    /// (`merge_runs`) adds every row to its bar.
     ///
     /// Rows come sorted by ts inside a block, so dozens of rows in a row
     /// land in the same bar. Instead of finding the bar in the map for every
     /// row, a run of such rows is collected in a local `Run`: a row inside
     /// the run's bucket costs two comparisons. When a row falls outside it,
-    /// the run is merged into the map once and a new run starts. Nothing
-    /// relies on the rows being sorted: an out-of-order row only ends a run
-    /// early, and the merge gives the same bar as adding the rows one by one.
-    fn add_rows(&mut self, ts: &[i64], price_mantissa: &[i64], exponent: i8, size: &[u64]) {
+    /// the run is finished and a new run starts. Nothing relies on the rows
+    /// being sorted: an out-of-order row only ends a run early, and merging
+    /// the runs gives the same bar as adding the rows one by one.
+    fn runs(&self, ts: &[i64], price_mantissa: &[i64], exponent: i8, size: &[u64]) -> Vec<Bar> {
         let scale = 10f64.powi(exponent as i32);
         let (range_start, range_end) = (self.range_start, self.range_end);
+        let mut finished = Vec::new();
         let mut run: Option<Run> = None;
 
         for (i, &ts) in ts.iter().enumerate() {
@@ -248,16 +277,17 @@ impl BarBuilder {
                 }
             }
 
-            // The row starts a new run: hand the finished one to the map.
+            // The row starts a new run: put the finished one on the list.
             if let Some(done) = run.take() {
-                self.merge_run(done.bar);
+                finished.push(done.bar);
             }
             run = Some(self.start_run(ts, price, size));
         }
 
         if let Some(done) = run {
-            self.merge_run(done.bar);
+            finished.push(done.bar);
         }
+        finished
     }
 
     /// A run holding one row, in the bucket that contains `ts`.
@@ -290,16 +320,19 @@ impl BarBuilder {
             last_ts,
         }
     }
+}
 
-    /// Puts a finished run's bar into the map, or merges it into the bar
-    /// already there for its bucket (which came from earlier rows).
-    ///
-    /// A bar made wholly of one run is stored exactly as built, so its
-    /// vwap_num is summed in row order as before. A bar split over several
-    /// runs (an `add_rows` call ending mid-bar, or unsorted rows) adds each
-    /// run's subtotal instead: same value up to float rounding.
-    fn merge_run(&mut self, bar: Bar) {
-        match self.bars.entry(bar.ts) {
+/// Puts each finished run's bar into the map (keyed by bucket start ts), or
+/// merges it into the bar already there for its bucket (which came from
+/// earlier rows). `runs` must be in row order.
+///
+/// A bar made wholly of one run is stored exactly as built, so its
+/// vwap_num is summed in row order. A bar split over several runs (a block
+/// ending mid-bar, or unsorted rows) adds each run's subtotal instead: same
+/// value up to float rounding.
+fn merge_runs(bars: &mut BTreeMap<i64, Bar>, runs: Vec<Bar>) {
+    for bar in runs {
+        match bars.entry(bar.ts) {
             Entry::Vacant(slot) => {
                 slot.insert(bar);
             }
@@ -325,74 +358,96 @@ pub fn vwap<I>(
 where
     I: Iterator<Item = Result<ColumnBatch, Error>>,
 {
-    vwap_chunks(
-        batches.map(|b| b.map(ScanChunk::Batch)),
-        symbol_id,
-        range_start,
-        range_end,
-    )
+    check_range(range_start, range_end)?;
+    let mut sums = VwapSums::new(range_start, range_end);
+    for batch in batches {
+        let batch = batch?;
+        if batch.symbol_id != symbol_id {
+            continue;
+        }
+        sums.add_rows_in_range(
+            &batch.ts,
+            &batch.price_mantissa,
+            batch.exponent,
+            &batch.size,
+        );
+    }
+    Ok(sums.vwap())
 }
 
-/// `vwap` over the output of `Engine::scan_blocks` (see `scan::BlockScan`).
+/// `vwap` over the units of `Engine::scan_units`, on up to `threads` threads.
 ///
 /// Decodes price and size of each segment block. It decodes ts only for a
 /// block that sticks out of the range: when the block's zone map shows all
 /// its rows are in range, no row needs a ts check.
-pub fn vwap_chunks<I>(
-    chunks: I,
+///
+/// Each unit gets its own sums, added row by row; then the units' sums are
+/// added here in scan order. The result is the same, bit for bit, for every
+/// thread count. It can differ in the last digits from one running sum over
+/// all rows (`vwap`), because floating-point addition is grouped differently.
+pub fn vwap_units(
+    units: &[ScanUnit<'_>],
+    threads: usize,
     symbol_id: SymbolId,
     range_start: i64,
     range_end: i64,
-) -> Result<Option<f64>, Error>
-where
-    I: Iterator<Item = Result<ScanChunk, Error>>,
-{
+) -> Result<Option<f64>, Error> {
+    check_range(range_start, range_end)?;
+    let per_unit = map_in_order(units, threads, |unit| {
+        vwap_sums_of_unit(unit, symbol_id, range_start, range_end)
+    });
+
+    let mut total = VwapSums::new(range_start, range_end);
+    for sums in per_unit {
+        // The first failed unit in scan order decides the error.
+        let sums = sums?;
+        total.price_volume_sum += sums.price_volume_sum;
+        total.total_volume += sums.total_volume;
+    }
+    Ok(total.vwap())
+}
+
+/// The VWAP sums of one scan unit's rows (zero for another symbol).
+fn vwap_sums_of_unit(
+    unit: &ScanUnit<'_>,
+    symbol_id: SymbolId,
+    range_start: i64,
+    range_end: i64,
+) -> Result<VwapSums, Error> {
+    let mut sums = VwapSums::new(range_start, range_end);
+    if unit.symbol_id() != symbol_id {
+        return Ok(sums);
+    }
+    match unit {
+        ScanUnit::Block { reader, meta } => {
+            let block = reader.read_block(meta)?;
+            let price = block.decode_price_mantissa()?;
+            let size = block.decode_size()?;
+            if block.all_rows_within(range_start, range_end) {
+                sums.add_all_rows(&price, block.exponent, &size);
+            } else {
+                let ts = block.decode_ts()?;
+                sums.add_rows_in_range(&ts, &price, block.exponent, &size);
+            }
+        }
+        ScanUnit::Batch(batch) => sums.add_rows_in_range(
+            &batch.ts,
+            &batch.price_mantissa,
+            batch.exponent,
+            &batch.size,
+        ),
+    }
+    Ok(sums)
+}
+
+fn check_range(range_start: i64, range_end: i64) -> Result<(), Error> {
     if range_start > range_end {
         return Err(Error::InvalidRange {
             start: range_start,
             end: range_end,
         });
     }
-
-    let mut sums = VwapSums {
-        price_volume_sum: 0.0,
-        total_volume: 0,
-        range_start,
-        range_end,
-    };
-
-    for chunk in chunks {
-        let chunk = chunk?;
-        if chunk.symbol_id() != symbol_id {
-            continue;
-        }
-        match chunk {
-            ScanChunk::Block(block) => {
-                let price = block.decode_price_mantissa()?;
-                let size = block.decode_size()?;
-                if block.all_rows_within(range_start, range_end) {
-                    sums.add_all_rows(&price, block.exponent, &size);
-                } else {
-                    let ts = block.decode_ts()?;
-                    sums.add_rows_in_range(&ts, &price, block.exponent, &size);
-                }
-            }
-            ScanChunk::Batch(batch) => {
-                sums.add_rows_in_range(
-                    &batch.ts,
-                    &batch.price_mantissa,
-                    batch.exponent,
-                    &batch.size,
-                );
-            }
-        }
-    }
-
-    if sums.total_volume == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(sums.price_volume_sum / sums.total_volume as f64))
-    }
+    Ok(())
 }
 
 /// Running VWAP sums over `[range_start, range_end]` (both ends included).
@@ -408,6 +463,24 @@ struct VwapSums {
 }
 
 impl VwapSums {
+    fn new(range_start: i64, range_end: i64) -> VwapSums {
+        VwapSums {
+            price_volume_sum: 0.0,
+            total_volume: 0,
+            range_start,
+            range_end,
+        }
+    }
+
+    /// `None` when no volume was added.
+    fn vwap(&self) -> Option<f64> {
+        if self.total_volume == 0 {
+            None
+        } else {
+            Some(self.price_volume_sum / self.total_volume as f64)
+        }
+    }
+
     fn add(&mut self, price_mantissa: i64, scale: f64, size: u64) {
         let price = price_mantissa as f64 * scale;
         self.price_volume_sum += price * size as f64;
@@ -477,83 +550,135 @@ pub fn top_n_by_volume<I>(
 where
     I: Iterator<Item = Result<ColumnBatch, Error>>,
 {
-    top_n_by_volume_chunks(
-        batches.map(|b| b.map(ScanChunk::Batch)),
-        symbol_id,
-        range_start,
-        range_end,
-        n,
-    )
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    check_range(range_start, range_end)?;
+    let mut top = TopN::new(n, range_start, range_end);
+    for batch in batches {
+        let batch = batch?;
+        if batch.symbol_id != symbol_id {
+            continue;
+        }
+        top.add_rows(&batch.ts, &batch.size, &batch.trade_id);
+    }
+    Ok(top.into_sorted())
 }
 
-/// `top_n_by_volume` over the output of `Engine::scan_blocks` (see
-/// `scan::BlockScan`).
+/// `top_n_by_volume` over the units of `Engine::scan_units`, on up to
+/// `threads` threads.
 ///
-/// Decodes size of each segment block first. Then it decodes ts and
-/// trade_id only if some in-range row of the block could enter the top N
-/// (see `TopN::might_take_a_row`). ts is also decoded up front for a block
-/// that sticks out of the range, to tell which rows are in it.
-pub fn top_n_by_volume_chunks<I>(
-    chunks: I,
+/// Each unit finds its own top N, possibly on another thread; then all
+/// units' candidates are fed, in scan order, through the same top-N rule.
+/// Every row of the answer is in its own unit's top N, so nothing is lost.
+///
+/// # Skipping blocks without a winner
+///
+/// Decoding ts and trade_id is most of the cost of a block, and most blocks
+/// hold no row of the answer. The threads share one number, `bound`: the
+/// largest "N-th largest in-range volume inside one unit" seen so far. It
+/// only grows. Some unit already has N in-range rows at or above it, so the
+/// answer's N-th place is at or above it too, and a row strictly below it
+/// cannot be in the answer. A thread therefore skips a block (decodes only
+/// its size column, and ts if the block sticks out of the range) when none
+/// of its in-range rows reaches `bound`. A row equal to `bound` is kept: it
+/// can still win a tie on volume with an earlier ts.
+///
+/// # Why the answer does not depend on thread timing
+///
+/// Which blocks get skipped depends on how fast each thread got there, but
+/// the merge does not see the difference:
+///   - A unit that is not skipped returns its top N computed from its own
+///     rows alone, the same on every run.
+///   - Once all threads are done, `bound` holds the same value on every run:
+///     the largest N-th place volume of any unit. (A skipped unit's rows
+///     were all below the value that skipped it, so its N-th place is below
+///     the final value and could not have raised it.)
+///   - The merge keeps only candidates at or above that final value. A
+///     skipped unit would have had no such candidate, for the same reason.
+///
+/// So the merge sees exactly the same candidates, in the same order, every
+/// time and at every thread count, and returns the same top N.
+///
+/// One thing does depend on timing: a block whose ts or trade_id column is
+/// malformed although the block passed its CRC check reports an error only
+/// if it is not skipped.
+pub fn top_n_by_volume_units(
+    units: &[ScanUnit<'_>],
+    threads: usize,
     symbol_id: SymbolId,
     range_start: i64,
     range_end: i64,
     n: usize,
-) -> Result<Vec<TopNEntry>, Error>
-where
-    I: Iterator<Item = Result<ScanChunk, Error>>,
-{
+) -> Result<Vec<TopNEntry>, Error> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    if range_start > range_end {
-        return Err(Error::InvalidRange {
-            start: range_start,
-            end: range_end,
-        });
-    }
+    check_range(range_start, range_end)?;
 
-    let mut top = TopN {
-        heap: BinaryHeap::with_capacity(n + 1),
-        n,
-        range_start,
-        range_end,
-    };
+    let bound = AtomicU64::new(0);
+    let per_unit = map_in_order(units, threads, |unit| {
+        top_n_of_unit(unit, symbol_id, n, range_start, range_end, &bound)
+    });
+    // Every thread has finished, so this is the final value.
+    let bound = bound.into_inner();
 
-    for chunk in chunks {
-        let chunk = chunk?;
-        if chunk.symbol_id() != symbol_id {
-            continue;
-        }
-        match chunk {
-            ScanChunk::Block(block) => {
-                let size = block.decode_size()?;
-                // `None` means the zone map shows every row is in range.
-                let filter_ts = if block.all_rows_within(range_start, range_end) {
-                    None
-                } else {
-                    Some(block.decode_ts()?)
-                };
-                if !top.might_take_a_row(filter_ts.as_deref(), &size) {
-                    continue;
-                }
-                let ts = match filter_ts {
-                    Some(ts) => ts,
-                    None => block.decode_ts()?,
-                };
-                let trade_id = block.decode_trade_id()?;
-                top.add_rows(&ts, &size, &trade_id);
-            }
-            ScanChunk::Batch(batch) => {
-                top.add_rows(&batch.ts, &batch.size, &batch.trade_id);
+    let mut top = TopN::new(n, range_start, range_end);
+    for candidates in per_unit {
+        // The first failed unit in scan order decides the error.
+        for entry in candidates? {
+            if entry.volume >= bound {
+                top.offer(entry);
             }
         }
     }
+    Ok(top.into_sorted())
+}
 
-    // Collect and sort descending by volume.
-    let mut result: Vec<TopNEntry> = top.heap.into_iter().collect();
-    result.sort();
-    Ok(result)
+/// One unit's own top N, sorted (empty for another symbol, or when the
+/// block is skipped: see `top_n_by_volume_units`). Raises `bound` to the
+/// unit's N-th place volume when the unit has N in-range rows.
+fn top_n_of_unit(
+    unit: &ScanUnit<'_>,
+    symbol_id: SymbolId,
+    n: usize,
+    range_start: i64,
+    range_end: i64,
+    bound: &AtomicU64,
+) -> Result<Vec<TopNEntry>, Error> {
+    if unit.symbol_id() != symbol_id {
+        return Ok(Vec::new());
+    }
+    let mut top = TopN::new(n, range_start, range_end);
+    match unit {
+        ScanUnit::Block { reader, meta } => {
+            let block = reader.read_block(meta)?;
+            let size = block.decode_size()?;
+            // `None` means the zone map shows every row is in range.
+            let filter_ts = if block.all_rows_within(range_start, range_end) {
+                None
+            } else {
+                Some(block.decode_ts()?)
+            };
+            // Relaxed is enough: any value another thread stored is a valid
+            // bound, and a stale (smaller) one only skips less.
+            let floor = bound.load(Ordering::Relaxed);
+            if !top.any_row_reaches(filter_ts.as_deref(), &size, floor) {
+                return Ok(Vec::new());
+            }
+            let ts = match filter_ts {
+                Some(ts) => ts,
+                None => block.decode_ts()?,
+            };
+            let trade_id = block.decode_trade_id()?;
+            top.add_rows(&ts, &size, &trade_id);
+        }
+        ScanUnit::Batch(batch) => top.add_rows(&batch.ts, &batch.size, &batch.trade_id),
+    }
+    if let Some(last) = top.last_place() {
+        bound.fetch_max(last.volume, Ordering::Relaxed);
+    }
+    Ok(top.into_sorted())
 }
 
 /// The top N rows seen so far, over `[range_start, range_end]` (both ends
@@ -570,6 +695,22 @@ struct TopN {
 }
 
 impl TopN {
+    fn new(n: usize, range_start: i64, range_end: i64) -> TopN {
+        TopN {
+            heap: BinaryHeap::with_capacity(n + 1),
+            n,
+            range_start,
+            range_end,
+        }
+    }
+
+    /// The entries, best first.
+    fn into_sorted(self) -> Vec<TopNEntry> {
+        let mut result: Vec<TopNEntry> = self.heap.into_iter().collect();
+        result.sort();
+        result
+    }
+
     fn in_range(&self, ts: i64) -> bool {
         ts >= self.range_start && ts <= self.range_end
     }
@@ -590,8 +731,33 @@ impl TopN {
         self.last_place().map_or(0, |entry| entry.volume)
     }
 
-    /// Adds each in-range row that enters the top N, evicting the last
-    /// place to make room. The slices are columns of the same rows.
+    /// Adds each in-range row that enters the top N (see `offer`). The
+    /// slices are columns of the same rows.
+    ///
+    /// Most rows have a volume below the last place's, so the loop checks
+    /// that first with one comparison against a local copy of it.
+    fn add_rows(&mut self, ts: &[i64], size: &[u64], trade_id: &[u64]) {
+        let mut smallest_volume = self.smallest_volume();
+
+        for (i, &volume) in size.iter().enumerate() {
+            if volume < smallest_volume {
+                continue;
+            }
+            let ts = ts[i];
+            if !self.in_range(ts) {
+                continue;
+            }
+            self.offer(TopNEntry {
+                trade_id: trade_id[i],
+                ts,
+                volume,
+            });
+            smallest_volume = self.smallest_volume();
+        }
+    }
+
+    /// Adds `entry` if it enters the top N, evicting the last place to make
+    /// room.
     ///
     /// The plain way is to push every row and then pop the heap's greatest
     /// entry (the worst rank: smallest volume, then latest ts). Once the
@@ -608,60 +774,32 @@ impl TopN {
     /// two such equal entries already inside the heap is evicted later, and
     /// their order in the result, still depend on the heap.) For distinct
     /// (volume, ts) pairs the result is the same as the plain way's.
-    ///
-    /// Most rows have a volume below the last place's, so the loop checks
-    /// that first with one comparison against a local copy of it.
-    fn add_rows(&mut self, ts: &[i64], size: &[u64], trade_id: &[u64]) {
-        let mut smallest_volume = self.smallest_volume();
-
-        for (i, &volume) in size.iter().enumerate() {
-            if volume < smallest_volume {
-                continue;
+    fn offer(&mut self, entry: TopNEntry) {
+        if let Some(last) = self.last_place() {
+            let ranks_after_last =
+                entry.volume < last.volume || (entry.volume == last.volume && entry.ts >= last.ts);
+            if ranks_after_last {
+                return;
             }
-            let ts = ts[i];
-            if !self.in_range(ts) {
-                continue;
-            }
-            if let Some(last) = self.last_place() {
-                // volume >= last.volume here, so "equal" is the tie case.
-                if volume == last.volume && ts >= last.ts {
-                    continue;
-                }
-            }
-
-            self.heap.push(TopNEntry {
-                trade_id: trade_id[i],
-                ts,
-                volume,
-            });
-            if self.heap.len() > self.n {
-                self.heap.pop(); // evicts the old last place
-            }
-            smallest_volume = self.smallest_volume();
+        }
+        self.heap.push(entry);
+        if self.heap.len() > self.n {
+            self.heap.pop(); // evicts the old last place
         }
     }
 
-    /// False when no in-range row of a block can enter the top N, so the
-    /// block's ts and trade_id need not be decoded.
-    ///
-    /// `add_rows` takes no row with a volume below the last place's. A row of
-    /// exactly that volume can still enter (the earlier ts wins a tie), so
-    /// it counts as a possible entry. This looks at volumes only, so it may
-    /// say yes for a block `add_rows` then takes nothing from, never the
-    /// other way round.
+    /// True when some in-range row of a block has a volume of at least
+    /// `floor`. Looks at volumes only, so a block can be judged before its
+    /// trade_id (and, if all its rows are in range, its ts) is decoded.
     ///
     /// `ts` is `None` when every row of the block is in range.
-    fn might_take_a_row(&self, ts: Option<&[i64]>, size: &[u64]) -> bool {
-        if self.last_place().is_none() {
-            return true;
-        }
-        let smallest = self.smallest_volume();
+    fn any_row_reaches(&self, ts: Option<&[i64]>, size: &[u64], floor: u64) -> bool {
         match ts {
-            None => size.iter().any(|&s| s >= smallest),
+            None => size.iter().any(|&s| s >= floor),
             Some(ts) => ts
                 .iter()
                 .zip(size)
-                .any(|(&t, &s)| self.in_range(t) && s >= smallest),
+                .any(|(&t, &s)| self.in_range(t) && s >= floor),
         }
     }
 }
@@ -767,29 +905,26 @@ mod tests {
     type Row = (i64, i64, u64);
     const EXPONENT: i8 = -2;
 
-    /// Feeds each slice of `calls` to one `BarBuilder::add_rows` call.
+    /// Turns each slice of `calls` into runs with one `BarSpec::runs` call,
+    /// merging them into one map.
     fn bars_from_calls(range: (i64, i64), interval_ns: i64, calls: &[&[Row]]) -> Vec<Bar> {
-        let mut builder = BarBuilder {
-            bars: BTreeMap::new(),
-            range_start: range.0,
-            range_end: range.1,
-            interval_ns,
-        };
+        let spec = BarSpec::new(range.0, range.1, interval_ns).unwrap();
+        let mut bars = BTreeMap::new();
         for rows in calls {
             let ts: Vec<i64> = rows.iter().map(|r| r.0).collect();
             let price: Vec<i64> = rows.iter().map(|r| r.1).collect();
             let size: Vec<u64> = rows.iter().map(|r| r.2).collect();
-            builder.add_rows(&ts, &price, EXPONENT, &size);
+            merge_runs(&mut bars, spec.runs(&ts, &price, EXPONENT, &size));
         }
-        builder.bars.into_values().collect()
+        bars.into_values().collect()
     }
 
-    /// All rows in one `add_rows` call.
+    /// All rows in one `runs` call.
     fn bars_at_once(range: (i64, i64), interval_ns: i64, rows: &[Row]) -> Vec<Bar> {
         bars_from_calls(range, interval_ns, &[rows])
     }
 
-    /// One `add_rows` call per row. Every run is then a single row, and
+    /// One `runs` call per row. Every run is then a single row, and
     /// merging a one-row run is exactly the old per-row update, so this is
     /// the row-at-a-time answer down to the last bit.
     fn bars_row_at_a_time(range: (i64, i64), interval_ns: i64, rows: &[Row]) -> Vec<Bar> {
@@ -979,17 +1114,12 @@ mod tests {
     type SizeRow = (i64, u64, u64);
 
     fn new_top_n(n: usize, range: (i64, i64)) -> TopN {
-        TopN {
-            heap: BinaryHeap::with_capacity(n + 1),
-            n,
-            range_start: range.0,
-            range_end: range.1,
-        }
+        TopN::new(n, range.0, range.1)
     }
 
     /// Feeds `rows` to `TopN::add_rows` in blocks of `block_rows`, checking
-    /// before each block that `might_take_a_row` says yes whenever
-    /// `add_rows` then changes the heap.
+    /// before each block that `any_row_reaches` the last place's volume
+    /// whenever `add_rows` then changes the heap.
     fn top_n_in_blocks(
         n: usize,
         range: (i64, i64),
@@ -1001,9 +1131,10 @@ mod tests {
             let ts: Vec<i64> = block.iter().map(|r| r.0).collect();
             let size: Vec<u64> = block.iter().map(|r| r.1).collect();
             let trade_id: Vec<u64> = block.iter().map(|r| r.2).collect();
-            let might = top.might_take_a_row(Some(&ts), &size);
+            let floor = top.smallest_volume();
+            let might = top.any_row_reaches(Some(&ts), &size, floor);
             if ts.iter().all(|&t| top.in_range(t)) {
-                assert_eq!(might, top.might_take_a_row(None, &size));
+                assert_eq!(might, top.any_row_reaches(None, &size, floor));
             }
             let before = top.heap.clone().into_sorted_vec();
             top.add_rows(&ts, &size, &trade_id);
@@ -1011,9 +1142,7 @@ mod tests {
                 assert!(might, "skipped a block that had a row to take");
             }
         }
-        let mut result: Vec<TopNEntry> = top.heap.into_iter().collect();
-        result.sort();
-        result
+        top.into_sorted()
     }
 
     /// The previous `add_rows`: push every in-range row, pop the greatest.

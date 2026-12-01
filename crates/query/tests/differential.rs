@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 
 use format::dz::Decimal64;
-use format::segment::BLOCK_ROWS;
+use format::segment::{SegmentReader, BLOCK_ROWS};
 use format::types::{Side, SymbolId, Trade};
-use query::agg::{ohlcv, ohlcv_ref, top_n_ref, vwap, vwap_ref, Bar};
+use query::agg::{ohlcv, ohlcv_ref, top_n_ref, vwap_ref, Bar};
 use query::asof::{asof_join, asof_join_ref, FlatTrade};
 use query::builder::{Db, Interval};
 use query::scan::Scan;
@@ -512,17 +512,25 @@ fn ohlcv_sparse_data_over_huge_interval_span() {
 // two 65,536-row blocks), so the queries decompress and decode real blocks.
 // Each kernel is checked against its naive reference on ranges whose ends
 // fall strictly inside a block, exactly on a block's first or last
-// timestamp, across block boundaries, and outside all data. VWAP and OHLCV
-// are also checked for exact (bit-for-bit) equality with the full-decode
-// path (`Engine::scan` + the batch kernels), so a change in summation order
-// would show up. Top-N needs no such check: with every ts unique, its
-// reference answer is fully determined and compared exactly.
+// timestamp, across block boundaries, and outside all data.
+//
+// Every query runs at 1, 2, 3 and 8 threads, and the result at each thread
+// count must be exactly (bit for bit) the 1-thread result. The 1-thread
+// result of OHLCV must also equal, bit for bit, the full-decode path
+// (`Engine::scan` + the batch kernel). VWAP's must equal the sum of
+// per-block subtotals in scan order, computed here from `Engine::scan`, so a
+// change in summation order would show up. Top-N needs no such check: with
+// every ts unique, its reference answer is fully determined and compared
+// exactly.
 //
 // Each kernel and layout is its own test so they run in parallel.
 
 const SEG_SYMBOL: &str = "SEG";
 const SEG_ROWS: usize = 150_000;
 const SEG_INTERVAL_NS: i64 = 60_000_000_000; // 1-minute bars
+
+/// The thread counts every segment-path query runs at. 1 runs inline.
+const THREADS: [usize; 4] = [1, 2, 3, 8];
 
 /// How a fixture splits its trades between segment files and the memtable.
 #[derive(Clone, Copy, Debug)]
@@ -670,29 +678,59 @@ fn seg_symbol_id(f: &SegFixture) -> SymbolId {
     f.engine.intern_symbol_ro(SEG_SYMBOL).unwrap()
 }
 
+/// VWAP exactly as the query computes it: per block (or memtable batch) a
+/// subtotal added row by row, then the subtotals added in scan order.
+fn vwap_of_block_subtotals(engine: &Engine, sym: SymbolId, start: i64, end: i64) -> Option<f64> {
+    let (mut num, mut volume) = (0f64, 0u64);
+    for batch in Scan::new(engine, sym, start, end) {
+        let batch = batch.unwrap();
+        let scale = 10f64.powi(batch.exponent as i32);
+        let (mut block_num, mut block_volume) = (0f64, 0u64);
+        for i in 0..batch.ts.len() {
+            if batch.ts[i] >= start && batch.ts[i] <= end {
+                let price = batch.price_mantissa[i] as f64 * scale;
+                block_num += price * batch.size[i] as f64;
+                block_volume += batch.size[i];
+            }
+        }
+        num += block_num;
+        volume += block_volume;
+    }
+    (volume > 0).then(|| num / volume as f64)
+}
+
 /// VWAP is inclusive on both ends.
 fn check_seg_vwap(f: &SegFixture) {
     let sym = seg_symbol_id(f);
     for (ts_start, ts_end) in seg_ranges(f) {
         let ctx = format!("range [{ts_start}, {ts_end}]");
-        let fast = Db::new(&f.engine)
-            .scan(SEG_SYMBOL)
-            .range(ts_start, ts_end)
-            .vwap()
-            .unwrap();
-        match (fast, vwap_ref(&f.price_rows, ts_start, ts_end)) {
+        let run = |threads: usize| {
+            Db::new(&f.engine)
+                .with_threads(threads)
+                .scan(SEG_SYMBOL)
+                .range(ts_start, ts_end)
+                .vwap()
+                .unwrap()
+        };
+        let one = run(1);
+        match (one, vwap_ref(&f.price_rows, ts_start, ts_end)) {
             (Some(a), Some(b)) => assert!(approx_eq(a, b), "{ctx} vwap {a} ≠ {b}"),
             (None, None) => {}
             (a, b) => panic!("{ctx} vwap mismatch: {a:?} vs {b:?}"),
         }
-        let full_decode = vwap(
-            Scan::new(&f.engine, sym, ts_start, ts_end),
-            sym,
-            ts_start,
-            ts_end,
-        )
-        .unwrap();
-        assert_eq!(fast, full_decode, "{ctx} vwap differs from full decode");
+        let subtotals = vwap_of_block_subtotals(&f.engine, sym, ts_start, ts_end);
+        assert_eq!(
+            one.map(f64::to_bits),
+            subtotals.map(f64::to_bits),
+            "{ctx} vwap differs from the sum of block subtotals"
+        );
+        for threads in THREADS {
+            assert_eq!(
+                run(threads).map(f64::to_bits),
+                one.map(f64::to_bits),
+                "{ctx} vwap at {threads} threads differs from 1 thread"
+            );
+        }
     }
 }
 
@@ -702,14 +740,41 @@ fn check_seg_top_n(f: &SegFixture) {
         let ctx = format!("range [{ts_start}, {ts_end}]");
         let expected = top_n_ref(&f.size_rows, ts_start, ts_end, 100);
         for n in [0usize, 1, 10, 100] {
-            let fast = Db::new(&f.engine)
-                .scan(SEG_SYMBOL)
-                .range(ts_start, ts_end)
-                .top_n(n)
-                .unwrap();
-            assert_eq!(fast, &expected[..n.min(expected.len())], "{ctx} top_n({n})");
+            for threads in THREADS {
+                let fast = Db::new(&f.engine)
+                    .with_threads(threads)
+                    .scan(SEG_SYMBOL)
+                    .range(ts_start, ts_end)
+                    .top_n(n)
+                    .unwrap();
+                // The reference answer is fully determined (every ts is
+                // unique), so equal to it means equal to the 1-thread result.
+                assert_eq!(
+                    fast,
+                    &expected[..n.min(expected.len())],
+                    "{ctx} top_n({n}) at {threads} threads"
+                );
+            }
         }
     }
+}
+
+/// Every field of every bar, floats as their bits.
+fn bar_bits(bars: &[Bar]) -> Vec<[u64; 8]> {
+    bars.iter()
+        .map(|b| {
+            [
+                b.ts as u64,
+                b.open.to_bits(),
+                b.high.to_bits(),
+                b.low.to_bits(),
+                b.close.to_bits(),
+                b.vwap_num.to_bits(),
+                b.volume,
+                b.trade_count,
+            ]
+        })
+        .collect()
 }
 
 /// OHLCV excludes rows with ts >= the range end.
@@ -717,14 +782,18 @@ fn check_seg_ohlcv(f: &SegFixture) {
     let sym = seg_symbol_id(f);
     for (ts_start, ts_end) in seg_ranges(f) {
         let ctx = format!("range [{ts_start}, {ts_end}]");
-        let fast = Db::new(&f.engine)
-            .scan(SEG_SYMBOL)
-            .range(ts_start, ts_end)
-            .bars(Interval::Custom(SEG_INTERVAL_NS))
-            .collect()
-            .unwrap();
+        let run = |threads: usize| {
+            Db::new(&f.engine)
+                .with_threads(threads)
+                .scan(SEG_SYMBOL)
+                .range(ts_start, ts_end)
+                .bars(Interval::Custom(SEG_INTERVAL_NS))
+                .collect()
+                .unwrap()
+        };
+        let one = run(1);
         let slow = ohlcv_ref(&f.price_rows, ts_start, ts_end, SEG_INTERVAL_NS);
-        assert_bars_match(&fast, &slow, &ctx);
+        assert_bars_match(&one, &slow, &ctx);
         let full_decode = ohlcv(
             Scan::new(&f.engine, sym, ts_start, ts_end),
             sym,
@@ -733,7 +802,18 @@ fn check_seg_ohlcv(f: &SegFixture) {
             SEG_INTERVAL_NS,
         )
         .unwrap();
-        assert_eq!(fast, full_decode, "{ctx} ohlcv differs from full decode");
+        assert_eq!(
+            bar_bits(&one),
+            bar_bits(&full_decode),
+            "{ctx} ohlcv differs from full decode"
+        );
+        for threads in THREADS {
+            assert_eq!(
+                bar_bits(&run(threads)),
+                bar_bits(&one),
+                "{ctx} ohlcv at {threads} threads differs from 1 thread"
+            );
+        }
     }
 }
 
@@ -796,4 +876,177 @@ fn segment_ohlcv_one_segment() {
 fn segment_ohlcv_segments_and_memtable() {
     let f = seg_fixture(Layout::TwoSegmentsAndMemtable, 1000, 12);
     check_seg_ohlcv(&f);
+}
+
+// ── Many small blocks: top-N's shared bound, and failing blocks ───────────────
+//
+// 30 scan units: 29 segments of one 1,000-row block each, then 1,000 rows
+// left in the memtable. Small blocks keep these tests fast while giving the
+// threads many units to share out.
+
+const MANY_SYMBOL: &str = "MANY";
+const MANY_UNITS: usize = 30;
+const MANY_UNIT_ROWS: usize = 1_000;
+/// The winners' volume; ordinary trades are at most 50.
+const WIN: u64 = 9_000;
+
+struct ManyFixture {
+    dir: TempDir,
+    engine: Engine,
+    trades: Vec<Trade>,
+}
+
+/// Unit `u` holds trades `u * 1,000 .. (u + 1) * 1,000`.
+fn many_blocks_fixture() -> ManyFixture {
+    let dir = TempDir::new();
+    let mut engine = open_engine(&dir);
+    let sym = engine.intern_symbol(MANY_SYMBOL).unwrap();
+    let mut rng = SmallRng::seed_from_u64(21);
+    let base_ts = 1_705_276_800_000_000_000i64;
+    let rows = MANY_UNITS * MANY_UNIT_ROWS;
+    let mut trades = gen_trades_max_size(&mut rng, sym, rows, base_ts, 100_000, 50);
+
+    let row = |unit: usize, offset: usize| unit * MANY_UNIT_ROWS + offset;
+    // An early block with 5 winners: on its own it sets the bound to WIN
+    // for N <= 5.
+    for offset in [100, 200, 300, 400, 500] {
+        trades[row(1, offset)].size = WIN;
+    }
+    // A late block with 12 winners: for N = 10 it alone sets the bound to
+    // WIN, yet only one of its winners makes the top 10, because ...
+    for offset in (100..=650).step_by(50) {
+        trades[row(25, offset)].size = WIN;
+    }
+    // ... these single winners tie with it on volume and have earlier ts.
+    // A block holding only a row equal to the bound must not be skipped.
+    for unit in [4, 9, 13, 22] {
+        trades[row(unit, 700)].size = WIN;
+    }
+    // One more in the memtable, later than all the others.
+    trades[row(29, 10)].size = WIN;
+    // A second tier, for N past the 22 winners.
+    for (unit, offset) in [(2, 5), (17, 5), (26, 5), (26, 6)] {
+        trades[row(unit, offset)].size = 8_000;
+    }
+
+    for unit in trades.chunks(MANY_UNIT_ROWS).take(MANY_UNITS - 1) {
+        engine.ingest(unit).unwrap();
+        engine.flush().unwrap();
+    }
+    engine
+        .ingest(trades.chunks(MANY_UNIT_ROWS).last().unwrap())
+        .unwrap();
+    ManyFixture {
+        dir,
+        engine,
+        trades,
+    }
+}
+
+#[test]
+fn top_n_shared_bound_is_timing_independent() {
+    let f = many_blocks_fixture();
+    let ts = |unit: usize, offset: usize| f.trades[unit * MANY_UNIT_ROWS + offset].ts;
+    let size_rows: Vec<(i64, u64, u64)> = f
+        .trades
+        .iter()
+        .map(|t| (t.ts, t.size, t.trade_id))
+        .collect();
+    let ranges = [
+        (i64::MIN, i64::MAX),
+        // Cuts through both winner blocks: two of the early block's winners
+        // and five of the late block's are outside it.
+        (ts(1, 250), ts(25, 400)),
+    ];
+
+    for (start, end) in ranges {
+        for n in [1, 3, 5, 10, 20, 25] {
+            let expected = top_n_ref(&size_rows, start, end, n);
+            let query = |threads: usize| {
+                Db::new(&f.engine)
+                    .with_threads(threads)
+                    .scan(MANY_SYMBOL)
+                    .range(start, end)
+                    .top_n(n)
+                    .unwrap()
+            };
+            assert_eq!(query(1), expected, "n={n} range [{start}, {end}]");
+            // Repeated, so a result that depended on which thread got where
+            // first would show up.
+            let iterations = if n == 10 { 50 } else { 5 };
+            for _ in 0..iterations {
+                for threads in [2, 3, 8] {
+                    assert_eq!(
+                        query(threads),
+                        expected,
+                        "n={n} range [{start}, {end}] at {threads} threads"
+                    );
+                }
+            }
+        }
+    }
+
+    // The design really has the ties described above: the top 10 holds the
+    // early block's 5 winners, the 4 single ones and one of the late block's.
+    let top10 = top_n_ref(&size_rows, i64::MIN, i64::MAX, 10);
+    assert!(top10.iter().all(|e| e.volume == WIN));
+    assert_eq!(top10[9].ts, ts(25, 100));
+}
+
+/// Flips one byte in the middle of the single block of segment `segment`,
+/// so the block fails its CRC check. Returns that block's stored CRC.
+fn corrupt_segment_block(f: &ManyFixture, segment: usize) -> u32 {
+    let path = f
+        .dir
+        .path()
+        .join(&f.engine.manifest().segments[segment].path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let reader = SegmentReader::open(bytes.clone()).unwrap();
+    let meta = &reader.block_index[0];
+    let at = meta.file_offset as usize + meta.byte_len as usize / 2;
+    bytes[at] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+    meta.crc32c
+}
+
+/// The stored CRC of the block a query failed on, for every kernel and
+/// thread count; panics unless every one failed with a CRC mismatch.
+fn failing_crcs(engine: &Engine) -> Vec<u32> {
+    let mut crcs = Vec::new();
+    for threads in THREADS {
+        let db = Db::new(engine).with_threads(threads);
+        let all = || db.scan(MANY_SYMBOL).range(i64::MIN, i64::MAX);
+        let errors = [
+            all().vwap().map(|_| ()),
+            all().top_n(10).map(|_| ()),
+            all().bars(Interval::Min1).collect().map(|_| ()),
+        ];
+        for result in errors {
+            match result {
+                Err(query::Error::Storage(storage::Error::Format(
+                    format::Error::Crc32Mismatch { stored, .. },
+                ))) => crcs.push(stored),
+                other => panic!("{threads} threads: expected a CRC error, got {other:?}"),
+            }
+        }
+    }
+    crcs
+}
+
+#[test]
+fn corrupted_block_fails_at_every_thread_count() {
+    let f = many_blocks_fixture();
+    let later = corrupt_segment_block(&f, 12);
+    let engine = open_engine(&f.dir);
+    assert!(failing_crcs(&engine).iter().all(|&crc| crc == later));
+
+    // With two bad blocks, the error is always the earlier block's, however
+    // the threads happen to run.
+    drop(engine);
+    let earlier = corrupt_segment_block(&f, 5);
+    assert_ne!(earlier, later);
+    let engine = open_engine(&f.dir);
+    for _ in 0..10 {
+        assert!(failing_crcs(&engine).iter().all(|&crc| crc == earlier));
+    }
 }

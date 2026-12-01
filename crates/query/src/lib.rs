@@ -2,6 +2,7 @@ pub mod agg;
 pub mod asof;
 pub mod batch;
 pub mod builder;
+mod parallel;
 pub mod scan;
 
 mod error;
