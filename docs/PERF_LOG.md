@@ -406,3 +406,58 @@ Gate: 243 passed, 0 failed, 3 ignored.
 19 or more digits and on exactly `-9223372036854775808` (a panic in debug
 builds, a garbage price in release). The new code sends those lines to the
 same original code, so the behaviour is unchanged.
+
+## Final. Full test suite and where it ended
+
+**Tests after the last change:** `cargo test --workspace`, including the
+1,000-seed chaos campaign: 266 passed, 0 failed, 4 ignored (207 passed
+before the work; the 59 new tests are the segment-path differential tests,
+thread-count equality tests, decoder and parser comparisons against copies
+of the old code, and the byte-identical writer test). The run was on the code
+of commit `76818f0`; only documentation changed after it. Its wall time
+(15 h 37 min) is not meaningful: the laptop hibernated overnight in the
+middle of it.
+
+**Before and after** (warm, ms, run 1 / run 2; DuckDB 1.5.4, 10 threads,
+Arrow output, tuned OHLCV SQL):
+
+| | tickdb before | tickdb after | DuckDB | after |
+|---|---|---|---|---|
+| OHLCV 1-min | 98.3 / 99.1 | 6.8 / 6.8 | 15.7 / 15.7 | tickdb about 2.3x faster |
+| VWAP | 59.0 / 59.4 | 4.0 / 4.0 | 2.6 / 2.9 | DuckDB 1.4–1.5x faster |
+| top 10 | 76.5 / 76.9 | 5.2 / 5.1 | 4.0 / 3.9 | DuckDB 1.3x faster |
+| ingest | 302 / 303 | 115 / 111 | 100 / 90 (load only) | about level |
+
+One thread on each side: OHLCV 32.6 / 32.6 against 65.4 / 66.9; VWAP
+24.9 / 25.3 against 10.5 / 10.5; top 10 32.7 / 33.0 against 13.2 / 13.2.
+
+**Stop reason.** The plan's list was exhausted. The stop rule (three kept
+changes in a row under 5%) never triggered.
+
+**Not improved.** Bytes per trade (6.50, unchanged; the format was not
+touched). Per-core speed on VWAP and top 10 is still about 2.5x behind
+DuckDB.
+
+**Not verified.** Real Binance data; any other machine; data larger than
+memory; several queries at once; the as-of join against anything; whether a
+DuckDB expert could write a faster OHLCV query than the tuned one used here.
+
+**Found along the way, not fixed** (none of them changed by this work):
+
+- `collect_trades` and the as-of join read whole blocks and don't filter
+  rows by the requested range, so a sub-range query over flushed data can
+  include rows outside the range (read from the code, not tested).
+- OHLCV `open`/`close` follow scan order. If late data is flushed in a later
+  segment, a bar that spans both segments gets the wrong open or close.
+- A price block that takes the f64 fallback path reports exponent 0 while its
+  mantissas are at exponent -8.
+- Memtable batches take the price exponent from the first trade of each
+  4,096-row chunk.
+- The price parser overflows on fractions of 19 or more digits.
+- `docs/FORMAT.md` section 5.1 describes the varint overflow rule slightly
+  differently from the code.
+- The comment at the top of `crates/query/src/agg.rs` still says the
+  100M rows/s/core target is met. It is not (about 61–80M at one thread).
+- `fuzz/Cargo.toml` doesn't build from the repo root (no `[workspace]`
+  table and not excluded from the root workspace).
+- `target/` and `bench/tickdb_bench_rs/target/` are tracked in git.
