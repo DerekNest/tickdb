@@ -551,6 +551,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "format",
+ "proptest",
  "serde",
  "serde_json",
  "storage",
