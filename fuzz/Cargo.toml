@@ -7,6 +7,11 @@ edition = "2021"
 [package.metadata]
 cargo-fuzz = true
 
+# Keeps this crate out of the root workspace (it needs nightly and the
+# sanitizer flags cargo-fuzz sets). Without this table cargo refuses to
+# build it: "current package believes it's in a workspace when it's not".
+[workspace]
+
 [dependencies]
 libfuzzer-sys = "0.4"
 format = { path = "../crates/format" }
