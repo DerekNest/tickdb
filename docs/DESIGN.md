@@ -97,19 +97,61 @@ Pull-based `ColumnBatch` pipeline (`crates/query`), operating directly on
 the same batches `MmapSegment::scan` yields — no intermediate row
 materialization between storage and query layers.
 
-**OHLCV** (`agg.rs::ohlcv`): single pass over batches, accumulating into a
-`BTreeMap<i64, Bar>` keyed by bucket start timestamp. This was originally a
-densely pre-allocated `Vec<Option<Bar>>` indexed by bucket number — correct
-and fast for a sane query (a day of 1-minute bars = 1,440 slots), but
-capable of a catastrophic allocation for a broad, sparse range with a small
-interval (`.range(i64::MIN, i64::MAX).bars(Interval::Sec1)` tried to
-allocate ~22GB). Found via the benchmark suite (§5, `docs/BENCHMARKS.md`)
-and fixed by switching to the sparse map: memory now scales with the
-number of buckets the *data* touches, not the query's nominal span. A
-related `i64` overflow in the bucket-timestamp arithmetic (`ts -
-range_start` overflowing when `range_start = i64::MIN`) was caught by the
-same test run and fixed with widened `i128` intermediates. Both are now
-regression-guarded by dedicated differential tests.
+**How a query runs now.** This describes the query path after the
+performance work of December 2026; the measurements and reasons for each
+step are in `docs/PERF_LOG.md`, and the profile that motivated it is in
+`docs/PERF_PLAN.md`.
+
+- *Lazy decode.* The scan (`Engine::scan_units`) gives each kernel a `RawBlock`
+  (checksummed and decompressed, nothing decoded) and the kernel decodes
+  only the columns it reads. VWAP decodes price and size. OHLCV decodes ts,
+  price and size. Top-N decodes size, and ts and trade_id only for a block
+  with a row that could make the list. A block whose zone map lies inside
+  the query range needs no ts check. The five columns of a block still share
+  one zstd frame, so all of them are decompressed either way.
+- *Per-block partial results on several threads.* The query lists the blocks
+  it must visit and worker threads take block numbers from a shared counter
+  (`std::thread::scope`, no new dependency). Each worker turns its block into
+  a partial result: a sum and a volume for VWAP, the block's bars for OHLCV,
+  the block's own top N for top-N. The calling thread merges the partials in
+  block order, so one thread and ten do the same arithmetic in the same
+  order and the result does not depend on the thread count (tests compare
+  bit for bit at 1, 2, 3 and 8 threads). `Db::with_threads` sets the
+  count (the benchmark binary reads `TICKDB_QUERY_THREADS` and passes it in). VWAP is a sum of per-block subtotals,
+  so its last digits differ from a single running sum.
+- *Batch varint decode.* The varint columns are read 8 bytes at a time: 8
+  one-byte values are taken in one step, otherwise one bit operation finds
+  where the next value ends. Values longer than 8 bytes and the end of a
+  column go through the original scalar decoder, so errors come from the
+  same code as before. No `unsafe`.
+- *One-shot zstd decompression* into a buffer sized from the block's row
+  count, capped so a corrupt footer cannot make the reader over-allocate.
+
+Segment writing (flush) and CSV parsing for ingest use the same ordered
+parallel map, with file order decided on one thread so the segment bytes
+are identical to the serial writer's.
+
+**OHLCV** (`agg.rs::ohlcv`): accumulates into a `BTreeMap<i64, Bar>` keyed
+by bucket start timestamp. Within a block, rows arrive in time order, so the
+bar being built lives in local variables with its bucket's first and last
+timestamp; a row inside that interval updates it with two comparisons, and
+only a row outside it ends the run, merges the finished bar into the map
+once and does the bucket arithmetic for the next one. Correctness does not
+depend on the order: an out-of-order row just ends the run early, and a test
+with shuffled rows checks the result equals row-at-a-time processing. The
+map is still the sparse one described next. It was originally a densely
+pre-allocated `Vec<Option<Bar>>` indexed by bucket number — correct and
+fast for a sane query (a day of 1-minute bars = 1,440 slots), but capable of
+a catastrophic allocation for a broad, sparse range with a small interval
+(`.range(i64::MIN, i64::MAX).bars(Interval::Sec1)` tried to allocate
+~22GB). Found via the benchmark suite (§5, `docs/BENCHMARKS.md`) and fixed
+by switching to the sparse map: memory now scales with the number of buckets
+the *data* touches, not the query's nominal span. A related `i64` overflow in
+the bucket-timestamp arithmetic (`ts - range_start` overflowing when
+`range_start = i64::MIN`) was caught by the same test run and fixed with
+widened `i128` intermediates. Both are now regression-guarded by dedicated
+differential tests. With several threads each block's bars are held until
+the merge (about 126 MB for 1-second bars over the benchmark data).
 
 **As-of join** (`asof.rs::asof_join`): two-pointer merge over two
 ts-sorted streams, O(|left| + |right|). The pointer invariant ("`right[rp]`
@@ -118,12 +160,18 @@ function's doc comment and verified against an O(n×m) naive reference in
 differential tests across 50 seeds.
 
 **Top-N by volume** (`agg.rs::top_n_by_volume`): fixed-size min-heap of
-size N, so memory is O(N) regardless of range size. `TopNEntry`'s `Ord`
-impl is intentionally "backwards" (smaller volume = "greater") so a plain
-`BinaryHeap<TopNEntry>` — not `BinaryHeap<Reverse<TopNEntry>>` — pops the
-smallest-volume entry for eviction; the differential tests caught a
-double-reversal bug here early (§ tool-use notes) where the initial
-`Reverse`-wrapped version evicted the *largest* volume instead.
+size N, so memory is O(N) regardless of range size. Once the heap is full,
+each row's size is first compared with the current Nth-place volume held in
+a local variable, and only a row that would stay in the list touches the
+heap (a row of equal volume only if its timestamp is earlier). Workers share
+a lower bound on the final Nth-place volume so they can skip decoding blocks
+with no candidate, and each block's own top N is merged in block order.
+`TopNEntry`'s `Ord` impl is intentionally "backwards" (smaller volume =
+"greater") so a plain `BinaryHeap<TopNEntry>` — not
+`BinaryHeap<Reverse<TopNEntry>>` — pops the smallest-volume entry for
+eviction; the differential tests caught a double-reversal bug here early
+(§ tool-use notes) where the initial `Reverse`-wrapped version evicted the
+*largest* volume instead.
 
 Every kernel above is checked against a naive, obviously-correct reference
 implementation over 50 seeds via `crates/query/tests/differential.rs` —
@@ -198,14 +246,41 @@ node's independent storage engine, and a follower correctly redirects.
 
 ## Phase 4 — Benchmarks (milestone 10)
 
-See `docs/BENCHMARKS.md` for the full methodology and results. Summary:
-tickdb is ~20% more compact than Zstd-compressed Parquet, and that is its
-only win. DuckDB is faster on every benchmarked query shape: roughly
-1.5–1.6x on OHLCV bar aggregation (the kernel tickdb is hand-tuned for),
-18–22x on VWAP and 9–17x on Top-N (simple full-table aggregates, exactly
-where a mature vectorized execution engine is expected to dominate a
-hand-written scalar kernel). An earlier version of this summary said
-tickdb was ~3x faster on OHLCV; that result could not be reproduced and
-is retracted in `docs/BENCHMARKS.md`. Numbers are on 2M-row synthetic data — real
-Binance data (`bench/download.sh`) is the remaining step for final numbers,
-not reachable from the sandboxed environment that built this project.
+See `docs/BENCHMARKS.md` for the full methodology and results, and
+`docs/PERF_LOG.md` for each performance change in order, including the ones
+not kept. Summary, on one machine (MacBook Air, Apple M5, 10 cores) and one
+synthetic 2,000,000-trade dataset, two runs, warm times at 10 threads on
+both sides:
+
+- tickdb is ~20% more compact than Zstd-compressed Parquet (6.50 vs 8.13
+  bytes/trade).
+- OHLCV 1-minute bars: tickdb 6.8 ms against DuckDB's 15.7 ms with its
+  tuned SQL (about 2.3x faster). Trades are stored sorted by time, so bars
+  take one pass with a few comparisons per row, while DuckDB runs a general
+  hash aggregation that cannot assume the file is sorted. This is a result
+  for this query on this dataset against the fastest correct DuckDB SQL
+  found, not a general claim.
+- VWAP: DuckDB is about 1.4-1.5x faster (4.0 ms against 2.6-2.9 ms). Top-N:
+  DuckDB is about 1.3x faster (5.1-5.2 ms against 3.9-4.0 ms). Limited to
+  one thread each, DuckDB is about 2.4x and 2.5x faster, so tickdb closes
+  much of the gap by scaling across cores. DuckDB reads fixed-width or
+  dictionary Parquet pages; tickdb walks varints and decompresses all five
+  columns of a block, because they share one zstd frame. Options that avoid
+  this need an on-disk format change (`docs/PERF_PLAN.md` §6) and are not
+  done.
+- Before the performance work (single thread, same machine) tickdb took 98
+  ms for OHLCV, 59 ms for VWAP and 77 ms for Top-N, and DuckDB was faster
+  on all three.
+- Not verified: real Binance data, other machines, larger-than-memory
+  data, the as-of join against DuckDB, and concurrent queries.
+
+An earlier version of this summary said tickdb was ~3x faster on OHLCV;
+that result could not be reproduced and was retracted in
+`docs/BENCHMARKS.md`. The July 2026 numbers, which had DuckDB winning every
+query by 1.5-22x, are kept there as earlier results (machine not recorded,
+old method). A later draft figure of 2.6x on OHLCV was also corrected to
+about 1.8x (before the later speed-ups) when the harness was found to be
+timing DuckDB's Python-object conversion (`docs/PERF_LOG.md`, entry 4b).
+Real Binance data (`bench/download.sh`) is the remaining step for final
+numbers, not reachable from the sandboxed environment that built this
+project.

@@ -1,7 +1,7 @@
 # tickdb
 
 A from-scratch distributed columnar tick-data storage engine in Rust:
-custom binary segment format, a vectorized query layer, and Raft
+custom binary segment format, a columnar query layer, and Raft
 replication built and verified by a deterministic simulation harness —
 built as a systems-engineering portfolio project, not for production quant
 use.
@@ -17,7 +17,12 @@ use.
   compaction.
 - **Query engine** (`crates/query`): OHLCV resample, VWAP, top-N, and a
   two-pointer as-of join — every kernel checked against a naive reference
-  implementation across 50 seeds in differential tests.
+  implementation across 50 seeds in differential tests. Queries decode only
+  the columns they read and work on blocks on several threads, merged in
+  block order so the result does not depend on the thread count. On one
+  synthetic 2,000,000-trade dataset, on one laptop, OHLCV 1-minute bars run
+  about 2.3x faster than DuckDB's tuned SQL, while DuckDB is faster on VWAP
+  (about 1.4-1.5x) and top-10 by volume (about 1.3x). See the table below.
 - **Raft consensus** (`crates/raft`, `crates/sim`): an I/O-free
   `RaftNode::step` state machine, log compaction with leader-installed
   snapshots, and a deterministic simulation harness that ran **1,000
@@ -108,20 +113,55 @@ why the WAL fsync policy is structured the way it is, the crash-recovery
 correctness argument, the Raft safety-property proofs) and
 `docs/BENCHMARKS.md` for benchmark methodology, results, and an honest
 accounting of where the implementation falls short of its original
-throughput targets.
+throughput target.
+
+## Benchmarks, in short
+
+2,000,000 synthetic trades, one machine (MacBook Air, Apple M5, 10 cores,
+16 GB), two runs, commit `76818f0`, warm times in milliseconds (median of 10
+executions in one process). DuckDB 1.5.4 with 10 threads, results
+materialized as Arrow tables, OHLCV with the fastest correct SQL I found.
+
+| query | tickdb | DuckDB | |
+|---|---|---|---|
+| OHLCV 1-min bars | 6.8 / 6.8 | 15.7 / 15.7 | tickdb about 2.3x faster |
+| VWAP, full range | 4.0 / 4.0 | 2.6 / 2.9 | DuckDB about 1.4-1.5x faster |
+| top 10 by volume | 5.2 / 5.1 | 4.0 / 3.9 | DuckDB about 1.3x faster |
+
+Per core (one thread each) DuckDB is still about 2.4x faster on VWAP and
+about 2.5x on top 10, and tickdb about 2x faster on OHLCV. tickdb wins OHLCV
+because trades are stored sorted by time, so bars take one cheap pass, while
+DuckDB runs a general hash aggregation. DuckDB wins VWAP and top 10 because
+it reads fixed-width Parquet pages, while tickdb walks varints and has to
+decompress all five columns of a block. Storage is unchanged at 6.5
+bytes/trade, about 20% smaller than Parquet+Zstd. Ingest of the CSV is
+about 17-18M rows/s, close to DuckDB's CSV load into memory, though the two
+do different work.
+
+Before this work the same queries took 98 ms (OHLCV), 59 ms (VWAP) and 77 ms
+(top 10) on one thread, and DuckDB won all three. Not verified: real Binance
+data, other machines, larger-than-memory data, the as-of join against DuckDB,
+and concurrent queries. Methods, caveats, the single-thread table and how to
+reproduce are in `docs/BENCHMARKS.md`; every change and the attempts that
+were dropped are in `docs/PERF_LOG.md`.
 
 ## What this project is (and isn't) trying to demonstrate
 
 This is a systems-engineering portfolio piece: the goal was to build
 something with real depth in storage formats, crash recovery, query
-vectorization, and distributed consensus — not to out-perform DuckDB or
+execution, and distributed consensus — not to out-perform DuckDB or
 compete with a production time-series database. `docs/BENCHMARKS.md` is
-explicit about where tickdb wins (compactness only — roughly 20% smaller
-than Zstd-compressed Parquet), where a mature vectorized engine like
-DuckDB clearly wins (every benchmarked query shape, including the
-hand-tuned OHLCV kernel, by margins ranging from ~1.5x to ~22x
-depending on the query), and where the implementation misses its own
-originally-stated targets (OHLCV throughput by roughly 6.3-6.6x). As-of
-join throughput was never benchmarked against DuckDB, so no comparison
-is claimed either way — reported as measured, not adjusted to flatter
-the result.
+explicit about the results on one machine and one synthetic dataset:
+tickdb is about 20% smaller than Zstd-compressed Parquet, faster than
+DuckDB on OHLCV 1-minute bars (about 2.3x at 10 threads), and slower than
+DuckDB on VWAP and top-10 by volume (about 1.3-1.5x at 10 threads, about
+2.4-2.5x per core). It also misses its own original target of 100M
+rows/sec/core: at one thread it does about 61M, 80M and 61M rows/sec on
+OHLCV, VWAP and top 10. Options that would help VWAP and top 10 further need
+an on-disk format change and are listed in `docs/PERF_PLAN.md` section 6,
+not done. An earlier claim that tickdb was about 3x faster on OHLCV was
+retracted after it could not be reproduced, and a later margin was
+corrected after a harness fault (see `docs/BENCHMARKS.md` and
+`docs/PERF_LOG.md`). As-of join throughput was never benchmarked against
+DuckDB, so no comparison is claimed either way — reported as measured, not
+adjusted to flatter the result.

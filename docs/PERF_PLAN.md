@@ -300,3 +300,30 @@ pages and never has to walk varints byte by byte. Even with every item above,
 tickdb decodes each value individually. The realistic outcome is single-digit
 multiples on VWAP and top 10, not parity, and whatever OHLCV comes out at must
 be compared against the faster DuckDB SQL from section 4.
+
+## 8. Outcome (2026-12-01)
+
+Every item was attempted, in order. Details and numbers for each are in
+`docs/PERF_LOG.md`.
+
+| item | result | commit |
+|---|---|---|
+| 0. harness v2 | done; later corrected to time DuckDB with Arrow output | `27ae54b`, `f9e62a3` |
+| 1. decode only needed columns | kept | `6a4a503` |
+| 2. OHLCV per-run accumulation | kept | `853303a` |
+| 3. top-N cutoff check | kept | `dc823dc` |
+| 4. blocks on several threads | kept | `8d023e6` |
+| 5. one-shot zstd | kept | `3525dac` |
+| 6. batch varint decode | kept | `6666f23` |
+| 7. thin LTO for the bench crate | not kept (about 3%, inside noise) | none |
+| 8. parallel flush | kept | `b7e40b1` |
+| 9. CSV parsing | kept | `76818f0` |
+
+Predictions against results, warm, 10 threads: VWAP predicted 8–10 ms,
+measured 4.0; top 10 predicted 8–12 ms, measured 5.1–5.2; OHLCV predicted
+12–15 ms, measured 6.8. The plan underestimated how well the per-block work
+would spread over the cores and what the batch varint decoder would save.
+Section 7 predicted DuckDB would still win VWAP and top 10; it does, by
+1.3–1.5x at 10 threads and about 2.5x per core. Section 7 did not predict
+that tickdb would come out ahead on OHLCV. The format decisions in section 6
+are untouched.
