@@ -357,3 +357,52 @@ equals the old one from byte 16 on (bytes 8–15 are the creation time).
 About 22% faster. Queries unchanged (OHLCV 6.8, VWAP 4.0, top 10 5.1–5.2 ms
 warm). Gate: 233 passed, 0 failed, 3 ignored. Flush and compaction now use
 every core while they run.
+
+## 9. CSV parsing: one pass per line, on several threads — kept (`76818f0`)
+
+Two steps landed in one commit; the parse-only timings below separate them.
+
+**Step 1, a fast path for ordinary lines.** The old parser copied each line
+into a buffer, walked it once to find the commas, then walked each field
+again with an overflow check on every digit: about 55 ns per line. The new
+fast path reads each field digit by digit straight up to its comma, once,
+out of a large buffer, and skips the per-digit overflow check wherever the
+field's length proves overflow impossible. Any line that isn't plain (the
+first line, blank lines, wrong field counts, signs, very long numbers, bad
+bytes) is handed to the original parsing code, unchanged, so every error and
+edge case is decided by the same code as before.
+
+**Step 2, threads.** The input is read 8 MiB at a time (it still works on
+stdin), cut at line boundaries into pieces, and the pieces are parsed on
+several threads with the same ordered parallel map as entries 4 and 8. One
+thread then copies the trades into 4,096-row batches in file order and calls
+the ingest callback, so the WAL records and everything after them are the
+same as before, including stopping at the first bad line.
+
+Parse only, whole file in memory, median of 11 (agent's harness, machine
+somewhat busy): old 110 ms; step 1 on one thread 51 ms; step 2 on 10 threads
+14 ms.
+
+| ingest, 2,000,000 rows | before | after | DuckDB CSV load | DuckDB load + Parquet write |
+|---|---|---|---|---|
+| time, ms | 241 / 231 | 115 / 111 (also 98 / 108 in a second pair of runs) | 100 / 90 | 150 / 130 |
+| rows/s | 8.3M / 8.7M | 17.4M / 18.1M (20.5M / 18.5M) | 19.4M / 22.7M | 13.5M / 15.8M |
+
+About 2.1x faster than entry 8 and 2.6–3.1x faster than the starting point.
+tickdb's ingest (parse, WAL with `--fsync never`, memtable, sort, encode,
+compress, write and fsync the segment) now takes about as long as DuckDB
+loading the CSV into memory, and less than DuckDB loading it and writing
+Parquet. The WAL is not fsynced in this benchmark, as before; with the
+default 50 ms fsync policy tickdb would be slower.
+
+Tests: a verbatim copy of the old parser is kept in the test module, and
+proptests compare old and new on generated CSV (valid rows, injected faults,
+CRLF, missing final newline, windows of a few bytes so lines straddle
+windows constantly), checking every batch and the final result. Ingest from
+a file and from stdin both give a segment byte-identical to the old one.
+Gate: 243 passed, 0 failed, 3 ignored.
+
+**Found, not fixed.** The original price parser overflows on a fraction of
+19 or more digits and on exactly `-9223372036854775808` (a panic in debug
+builds, a garbage price in release). The new code sends those lines to the
+same original code, so the behaviour is unchanged.
