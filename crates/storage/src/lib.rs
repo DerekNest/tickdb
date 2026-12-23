@@ -1,5 +1,6 @@
 pub mod compaction;
 pub mod engine;
+mod files;
 pub mod manifest;
 pub mod memtable;
 pub mod mmap;

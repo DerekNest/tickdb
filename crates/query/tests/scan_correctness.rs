@@ -381,6 +381,34 @@ fn prices_that_cannot_share_an_exponent_keep_their_value() {
     check_all(&engine, "S", &trades, BASE, BASE + 10, "segment");
 }
 
+/// Sizes that add up to more than a u64 holds. The sum used to wrap around
+/// in a release build and give a small volume and a huge VWAP.
+#[test]
+fn a_volume_over_64_bits_is_an_error_and_never_a_wrong_number() {
+    let dir = TempDir::new();
+    let mut engine = open(&dir);
+    let sym = engine.intern_symbol("S").unwrap();
+    let half = u64::MAX / 2;
+    let mut query = |ts, size, id| {
+        engine.ingest(&[trade(sym, ts, 100, 0, size, id)]).unwrap();
+        if id == 1 {
+            engine.flush().unwrap(); // so the sum is made of two parts
+        }
+        let db = Db::new(&engine);
+        let scan = || db.scan("S").range(BASE, BASE + 10 * SEC);
+        assert!(close(scan().vwap().unwrap().unwrap(), 100.0));
+        scan().bars(Interval::Sec10).collect()
+    };
+    assert_eq!(query(BASE, half, 0).unwrap()[0].volume, half);
+    assert_eq!(query(BASE + 1, half, 1).unwrap()[0].volume, u64::MAX - 1);
+    for id in 2..4 {
+        assert!(matches!(
+            query(BASE + 2, half, id),
+            Err(query::Error::VolumeOverflow { bar_ts: BASE })
+        ));
+    }
+}
+
 // ── Everything at once ────────────────────────────────────────────────────────
 
 /// Random trades, sent in random batches in random order, some of them
@@ -404,6 +432,11 @@ fn random_histories_match_the_reference_50_seeds() {
                     exponent: 0,
                 };
             }
+        }
+        // Ids that start again after a while, as with a source that numbers
+        // each day's trades from 0.
+        if rng.gen_bool(0.5) {
+            trades.iter_mut().for_each(|t| t.trade_id %= 60);
         }
         trades.sort_by_key(|t| (t.ts, t.trade_id));
 

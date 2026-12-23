@@ -12,6 +12,16 @@ every trade in BTCUSDT on binance on december 15, 2026: 1,890,915 of them. run o
 
 polars does the vwap in 7.4 ms on arm and 7.5 on x86, so on x86 it beats both.
 
+[a second run](https://github.com/DerekNest/tickdb/actions/runs/51252248879), after the crash-safety fixes, got slower machines for both, and a mac. tickdb took this share of duckdb's time:
+
+| query | arm | x86 | m1 (virtual, 3 cores) |
+|---|---|---|---|
+| ohlcv 1-min bars | 14.6 of 30.1 ms (2.1x faster) | 19.6 of 48.4 (2.5x) | 17.2 of 59.5 (3.5x) |
+| top 10 by volume | 8.3 of 11.5 (1.4x) | 10.7 of 15.4 (1.4x) | 9.6 of 21.1 (2.2x) |
+| vwap full range | 8.7 of 9.8 (1.1x) | 11.8 of 14.1 (1.2x) | 10.4 of 21.1 (2.0x) |
+
+so the ratios move by some tenths from run to run.
+
 ### one thread on each side
 
 | query | tickdb, arm | duckdb, arm | tickdb, x86 | duckdb, x86 | |

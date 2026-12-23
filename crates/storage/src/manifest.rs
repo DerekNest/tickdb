@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
+use crate::files::write_atomic;
 
 /// Metadata for one live segment file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,24 +41,20 @@ pub struct SegmentMeta {
     pub max_ts: i64,
     /// Total row count across all symbols.
     pub row_count: u64,
-    /// Generation counter — incremented by compaction.  When multiple segments
-    /// share the same date, the highest generation is the compacted result and
-    /// older ones are candidates for deletion once all readers release them.
+    /// Goes up by one for every new segment of a date, whether a flush or a
+    /// compaction wrote it. All segments in the manifest are live.
     pub generation: u32,
 }
 
 pub struct Manifest {
     /// Path to the MANIFEST file.
     manifest_path: PathBuf,
-    /// Temporary file path used during atomic rename.
-    tmp_path: PathBuf,
     /// Live segment list, kept in memory.
     pub segments: Vec<SegmentMeta>,
 }
 
 impl Manifest {
     const MANIFEST_FILENAME: &'static str = "MANIFEST";
-    const MANIFEST_TMP: &'static str = "MANIFEST.tmp";
 
     /// Loads or creates a manifest in `data_dir`.
     ///
@@ -65,7 +62,6 @@ impl Manifest {
     /// manifest.  If it exists but is corrupt, returns `Error::ManifestCorrupt`.
     pub fn load(data_dir: impl AsRef<Path>) -> Result<Self, Error> {
         let manifest_path = data_dir.as_ref().join(Self::MANIFEST_FILENAME);
-        let tmp_path = data_dir.as_ref().join(Self::MANIFEST_TMP);
 
         let segments = if manifest_path.exists() {
             let json = fs::read_to_string(&manifest_path).map_err(Error::Io)?;
@@ -77,33 +73,31 @@ impl Manifest {
 
         Ok(Manifest {
             manifest_path,
-            tmp_path,
             segments,
         })
     }
 
-    /// Adds a segment entry and atomically persists the updated manifest.
+    /// Adds a segment and saves the manifest.
     ///
-    /// The write order is:
-    ///   1. Write JSON to MANIFEST.tmp
-    ///   2. fsync MANIFEST.tmp
-    ///   3. rename MANIFEST.tmp → MANIFEST  (atomic on POSIX)
-    ///
-    /// A crash at step 1 or 2 leaves MANIFEST unchanged (still valid).
-    /// A crash at step 3 may leave .tmp behind, which is harmless — it's
-    /// overwritten on the next update.
+    /// The file is replaced as a whole (`write_atomic`), so a crash leaves the
+    /// old list or the new one. If saving fails, the list in memory stays as
+    /// it was.
     pub fn add_segment(&mut self, meta: SegmentMeta) -> Result<(), Error> {
-        self.segments.push(meta);
-        self.persist()
+        self.replace_segments(&[], meta)
     }
 
-    /// Removes segments by path and persists.
-    ///
-    /// Used by compaction to remove superseded segments from the manifest
-    /// before deleting their files.
-    pub fn remove_segments(&mut self, paths: &[&str]) -> Result<(), Error> {
-        self.segments.retain(|s| !paths.contains(&s.path.as_str()));
-        self.persist()
+    /// Puts `new` in the place of the segments `old`, and saves the manifest
+    /// once. It must not be two saves: a crash between them would leave a
+    /// manifest with neither the old segments nor the new one.
+    pub fn replace_segments(&mut self, old: &[SegmentMeta], new: SegmentMeta) -> Result<(), Error> {
+        let mut segments = self.segments.clone();
+        segments.retain(|s| old.iter().all(|o| o.path != s.path));
+        segments.push(new);
+        let json = serde_json::to_vec_pretty(&segments)
+            .map_err(|e| Error::ManifestCorrupt(e.to_string()))?;
+        write_atomic(&self.manifest_path, &json)?;
+        self.segments = segments;
+        Ok(())
     }
 
     /// Returns all segments covering a given date string ("YYYY-MM-DD"),
@@ -161,35 +155,9 @@ impl Manifest {
         data_dir: impl AsRef<Path>,
         table: &BTreeMap<String, u32>,
     ) -> Result<(), Error> {
-        let tmp = data_dir.as_ref().join("symbols.json.tmp");
-        let final_path = data_dir.as_ref().join("symbols.json");
-        let json = serde_json::to_string_pretty(table)
-            .map_err(|e| Error::ManifestCorrupt(e.to_string()))?;
-        fs::write(&tmp, json.as_bytes())?;
-        // fsync the tmp file before rename.
-        {
-            let f = fs::File::open(&tmp)?;
-            f.sync_data()?;
-        }
-        fs::rename(&tmp, &final_path)?;
-        Ok(())
-    }
-
-    fn persist(&self) -> Result<(), Error> {
-        let json = serde_json::to_string_pretty(&self.segments)
-            .map_err(|e| Error::ManifestCorrupt(e.to_string()))?;
-
-        fs::write(&self.tmp_path, json.as_bytes())?;
-
-        // fsync the tmp file to ensure data reaches disk before the rename.
-        {
-            let f = fs::File::open(&self.tmp_path)?;
-            f.sync_data()?;
-        }
-
-        // Atomic rename — on POSIX this is guaranteed to be atomic.
-        fs::rename(&self.tmp_path, &self.manifest_path)?;
-
+        let json =
+            serde_json::to_vec_pretty(table).map_err(|e| Error::ManifestCorrupt(e.to_string()))?;
+        write_atomic(&data_dir.as_ref().join("symbols.json"), &json)?;
         Ok(())
     }
 }
@@ -251,18 +219,24 @@ mod tests {
     }
 
     #[test]
-    fn remove_segment() {
+    fn replace_segments() {
         let dir = TempDir::new();
         let mut m = Manifest::load(dir.path()).unwrap();
-        m.add_segment(sample_meta("2024-01-01", 0)).unwrap();
-        m.add_segment(sample_meta("2024-01-01", 1)).unwrap();
-        m.remove_segments(&["segments/2024-01-01/0.tkdb"]).unwrap();
-        assert_eq!(m.segments.len(), 1);
-        assert_eq!(m.segments[0].generation, 1);
+        let old = [sample_meta("2024-01-01", 0), sample_meta("2024-01-01", 1)];
+        m.add_segment(old[0].clone()).unwrap();
+        m.add_segment(sample_meta("2024-01-02", 0)).unwrap();
+        m.add_segment(old[1].clone()).unwrap();
+        m.replace_segments(&old, sample_meta("2024-01-01", 2))
+            .unwrap();
 
-        // Reload confirms the removal is persisted.
-        let m2 = Manifest::load(dir.path()).unwrap();
-        assert_eq!(m2.segments.len(), 1);
+        let reloaded = Manifest::load(dir.path()).unwrap();
+        for m in [m, reloaded] {
+            let paths: Vec<&str> = m.segments.iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(
+                paths,
+                ["segments/2024-01-02/0.tkdb", "segments/2024-01-01/2.tkdb"]
+            );
+        }
     }
 
     #[test]

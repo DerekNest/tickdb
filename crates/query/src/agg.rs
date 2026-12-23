@@ -40,7 +40,8 @@ pub struct Bar {
     pub close: f64,
     /// Sum of size * price (for VWAP = vwap_num / volume).
     pub vwap_num: f64,
-    /// Total volume (sum of sizes).
+    /// Total volume (sum of sizes). A query that would return a sum over
+    /// `u64::MAX` fails instead (see `finish_bars`).
     pub volume: u64,
     pub trade_count: u64,
 }
@@ -79,7 +80,7 @@ impl Bar {
         }
         self.close = price;
         self.vwap_num += price * size as f64;
-        self.volume += size;
+        self.volume = self.volume.saturating_add(size);
         self.trade_count += 1;
     }
 
@@ -95,7 +96,7 @@ impl Bar {
         }
         self.close = later.close;
         self.vwap_num += later.vwap_num;
-        self.volume += later.volume;
+        self.volume = self.volume.saturating_add(later.volume);
         self.trade_count += later.trade_count;
     }
 }
@@ -152,8 +153,19 @@ where
         );
         merge_runs(&mut bars, runs);
     }
-    // BTreeMap iterates in key order, so bars are already ts-sorted.
-    Ok(bars.into_values().collect())
+    finish_bars(bars)
+}
+
+/// The bars in time order, which is the map's order.
+///
+/// Volumes are added up with a limit of `u64::MAX`, so a bar with exactly that
+/// much stands for a sum that did not fit. That is an error, because any
+/// number in its place would be wrong.
+fn finish_bars(bars: BTreeMap<i64, Bar>) -> Result<Vec<Bar>, Error> {
+    match bars.values().find(|bar| bar.volume == u64::MAX) {
+        Some(bar) => Err(Error::VolumeOverflow { bar_ts: bar.ts }),
+        None => Ok(bars.into_values().collect()),
+    }
 }
 
 /// `ohlcv` over the units of `Engine::scan_units`, on up to `threads`
@@ -182,7 +194,7 @@ pub fn ohlcv_units(
         // returned does not depend on which thread failed first.
         merge_runs(&mut bars, runs?);
     }
-    Ok(bars.into_values().collect())
+    finish_bars(bars)
 }
 
 /// What an OHLCV query asks for: the range `[range_start, range_end)` and
@@ -479,7 +491,7 @@ fn check_range(range_start: i64, range_end: i64) -> Result<(), Error> {
 /// the last bit.
 struct VwapSums {
     price_volume_sum: f64,
-    total_volume: u64,
+    total_volume: u128,
     range_start: i64,
     range_end: i64,
 }
@@ -506,7 +518,7 @@ impl VwapSums {
     fn add(&mut self, price_mantissa: i64, scale: f64, size: u64) {
         let price = price_mantissa as f64 * scale;
         self.price_volume_sum += price * size as f64;
-        self.total_volume += size;
+        self.total_volume += u128::from(size);
     }
 
     /// Adds every row. Only for rows already known to be in range.

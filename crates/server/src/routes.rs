@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use format::segment::MAX_SYMBOL_NAME_LEN;
 use format::types::{Decimal64, Side, SymbolId, Trade};
 use query::builder::{Db, Interval};
 
@@ -95,6 +96,13 @@ pub async fn ingest(
             committed_index: None,
         })
         .into_response());
+    }
+
+    // Checked here and not only by the engine: once a write is in the Raft
+    // log it can't be refused any more.
+    let len = req.symbol.len();
+    if len > MAX_SYMBOL_NAME_LEN {
+        return Err(storage::Error::SymbolNameTooLong { len }.into());
     }
 
     let n = req.trades.len();

@@ -14,22 +14,16 @@ pub enum Error {
 
     #[error("arrow error: {0}")]
     Arrow(#[from] arrow::error::ArrowError),
-
-    /// Reserved for future request-validation errors (e.g. malformed query params
-    /// beyond what serde already rejects).
-    #[allow(dead_code)]
-    #[error("bad request: {0}")]
-    BadRequest(String),
 }
 
 impl Error {
     fn status(&self) -> StatusCode {
         match self {
+            Error::Storage(storage::Error::SymbolNameTooLong { .. }) => StatusCode::BAD_REQUEST,
             Error::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Arrow(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Query(query::Error::SymbolNotFound(_)) => StatusCode::NOT_FOUND,
             Error::Query(_) => StatusCode::BAD_REQUEST,
-            Error::BadRequest(_) => StatusCode::BAD_REQUEST,
         }
     }
 }

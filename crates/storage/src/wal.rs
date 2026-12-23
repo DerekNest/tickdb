@@ -3,8 +3,8 @@
 /// # Record format (matches FORMAT.md §WAL)
 ///
 /// ```text
-/// [ len:    u32 LE ]   byte length of payload
-/// [ crc32: u32 LE ]   crc32 of payload only (not of len itself)
+/// [ len:     u32 LE ]   byte length of payload
+/// [ crc32:   u32 LE ]   crc32 of payload only (not of len itself)
 /// [ payload: bytes ]   hand-rolled serialization of Vec<Trade>
 /// ```
 ///
@@ -19,22 +19,31 @@
 ///                 -------
 ///                 38 bytes per trade
 ///
-/// Recovery reads records until EOF or the first truncated/corrupt record.
-/// A truncated final record (partial write at crash time) is silently dropped —
-/// only CRC-verified records are replayed.  This matches the `every_write`
-/// durability contract: acked writes were fsynced before the ack.
+/// # Recovery
+///
+/// A crash can only damage the end of the file, because every append starts
+/// after the last good record. What it left there is cut off, so that the next
+/// append follows a good record again. If there is a good record after a bad
+/// one, something else happened to the file. Opening it is an error then,
+/// because going on would throw away writes that were acknowledged.
+///
+/// (After a power failure this can also happen to a log written with a policy
+/// other than `EveryWrite`: several records may not have reached the disk yet,
+/// and the disk is free to write a later one first.)
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crc32fast::Hasher as Crc32Hasher;
-use format::types::{Decimal64, Side, SymbolId, Trade};
+use format::types::{Decimal64, Side, Trade};
 
 use crate::error::Error;
 
 /// Bytes per serialized Trade (fixed-width, no padding).
 pub const TRADE_WIRE_SIZE: usize = 4 + 8 + 8 + 1 + 8 + 1 + 8; // = 38
+
+/// Bytes in front of a record's payload: its length and its checksum.
+const HEADER_LEN: usize = 4 + 4;
 
 /// Controls how often the WAL is fsynced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,40 +58,57 @@ pub enum FsyncPolicy {
 }
 
 pub struct Wal {
-    writer: BufWriter<File>,
+    file: File,
     policy: FsyncPolicy,
     /// Total bytes written since last truncation — used for the 1 GiB flush trigger.
     bytes_written: u64,
     /// Wall-clock time of the last fsync (for EveryNMs).
     last_fsync: Instant,
+    /// Set when an append failed. Part of its record may be in the file, and a
+    /// record written after that could not be read back. So nothing more is
+    /// written until the log is emptied or opened again.
+    broken: bool,
 }
 
 impl Wal {
     /// Maximum WAL size before the engine triggers a flush (§2.3).
     pub const MAX_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 
-    /// Opens (or creates) the WAL file at `path`.
-    ///
-    /// Append-only: the file cursor is positioned at the end so new records
-    /// extend the log without overwriting existing data.
-    pub fn open(path: impl AsRef<Path>, policy: FsyncPolicy) -> Result<Self, Error> {
-        let file = OpenOptions::new()
+    /// Opens the WAL file at `path`, or creates it. Returns the batches in it
+    /// as well, and is ready to append after the last of them.
+    pub fn open(
+        path: impl AsRef<Path>,
+        policy: FsyncPolicy,
+    ) -> Result<(Self, Vec<Vec<Trade>>), Error> {
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path.as_ref())?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
 
-        let mut f = file;
-        // Seek to end so appends don't overwrite recovered data.
-        let existing_len = f.seek(SeekFrom::End(0))?;
+        let (batches, good) = read_records(&bytes)?;
+        if good < bytes.len() {
+            tracing::warn!(
+                offset = good,
+                dropped_bytes = bytes.len() - good,
+                "WAL: dropping the unfinished record at the end"
+            );
+            file.set_len(good as u64)?;
+            file.sync_all()?;
+        }
+        file.seek(SeekFrom::Start(good as u64))?;
 
-        Ok(Wal {
-            writer: BufWriter::new(f),
+        let wal = Wal {
+            file,
             policy,
-            bytes_written: existing_len,
+            bytes_written: good as u64,
             last_fsync: Instant::now(),
-        })
+            broken: false,
+        };
+        Ok((wal, batches))
     }
 
     /// Total bytes written to this WAL since last truncation.
@@ -104,35 +130,30 @@ impl Wal {
     /// Under `FsyncPolicy::EveryNMs(n)`, an fsync is issued if at least `n`
     /// milliseconds have elapsed since the last one.
     pub fn append(&mut self, trades: &[Trade]) -> Result<(), Error> {
-        let payload = serialize_trades(trades);
-        let len = payload.len() as u32;
-
-        let mut h = Crc32Hasher::new();
-        h.update(&payload);
-        let crc = h.finalize();
-
-        self.writer.write_all(&len.to_le_bytes())?;
-        self.writer.write_all(&crc.to_le_bytes())?;
-        self.writer.write_all(&payload)?;
-        self.writer.flush()?;
-
-        let record_bytes = 8u64 + payload.len() as u64;
-        self.bytes_written = self.bytes_written.saturating_add(record_bytes);
-
-        match self.policy {
-            FsyncPolicy::EveryWrite => {
-                self.writer.get_ref().sync_data()?;
-                self.last_fsync = Instant::now();
-            }
-            FsyncPolicy::EveryNMs(ms) => {
-                if self.last_fsync.elapsed() >= Duration::from_millis(ms) {
-                    self.writer.get_ref().sync_data()?;
-                    self.last_fsync = Instant::now();
-                }
-            }
-            FsyncPolicy::Never => {}
+        if self.broken {
+            return Err(Error::WalBroken);
         }
+        let payload = serialize_trades(trades);
+        let len = u32::try_from(payload.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL record over 4 GiB"))?;
+        let mut record = Vec::with_capacity(HEADER_LEN + payload.len());
+        record.extend_from_slice(&len.to_le_bytes());
+        record.extend_from_slice(&crc32fast::hash(&payload).to_le_bytes());
+        record.extend_from_slice(&payload);
 
+        self.broken = true; // until all of it worked
+        self.file.write_all(&record)?;
+        let sync = match self.policy {
+            FsyncPolicy::EveryWrite => true,
+            FsyncPolicy::EveryNMs(ms) => self.last_fsync.elapsed() >= Duration::from_millis(ms),
+            FsyncPolicy::Never => false,
+        };
+        if sync {
+            self.file.sync_data()?;
+            self.last_fsync = Instant::now();
+        }
+        self.broken = false;
+        self.bytes_written += record.len() as u64;
         Ok(())
     }
 
@@ -143,85 +164,38 @@ impl Wal {
     /// truncation, recovery replays a WAL whose trades are already in the
     /// segment — the dedup-by-trade_id in the memtable handles the overlap.
     pub fn truncate(&mut self) -> Result<(), Error> {
-        self.writer.flush()?;
-        let file = self.writer.get_mut();
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
         self.bytes_written = 0;
+        self.broken = false;
         Ok(())
     }
+}
 
-    /// Replays all valid records in `path` into the returned trade batches.
-    ///
-    /// Stops at the first truncated record (safe: it was a partial write at
-    /// crash time) and returns all records that passed CRC verification.
-    pub fn recover(path: impl AsRef<Path>) -> Result<Vec<Vec<Trade>>, Error> {
-        let mut file = match File::open(path.as_ref()) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-
-        let mut batches = Vec::new();
-        let mut offset: u64 = 0;
-
-        loop {
-            // Read the 8-byte header (len + crc32).
-            let mut header = [0u8; 8];
-            match file.read_exact(&mut header) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
-            }
-
-            // Safe: header is exactly 8 bytes; slices are statically sized.
-            let payload_len =
-                u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-            let stored_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-
-            // Sanity cap: a single record cannot exceed 512 MiB.
-            // (512 MiB / 38 bytes ≈ 14M trades — well above any realistic batch.)
-            if payload_len > 512 * 1024 * 1024 {
-                tracing::warn!(
-                    offset,
-                    payload_len,
-                    "WAL: implausible record length, stopping recovery"
-                );
-                break;
-            }
-
-            let mut payload = vec![0u8; payload_len];
-            match file.read_exact(&mut payload) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    // Partial payload — crash mid-write.  Drop this record.
-                    tracing::warn!(offset, "WAL: truncated record at end of log, dropping");
-                    break;
-                }
-                Err(e) => return Err(e.into()),
-            }
-
-            // Verify CRC before accepting data.
-            let mut h = Crc32Hasher::new();
-            h.update(&payload);
-            let computed_crc = h.finalize();
-
-            if computed_crc != stored_crc {
-                return Err(Error::WalCrc {
-                    stored: stored_crc,
-                    computed: computed_crc,
-                    offset,
-                });
-            }
-
-            let trades = deserialize_trades(&payload)?;
-            batches.push(trades);
-
-            offset += 8 + payload_len as u64;
-        }
-
-        Ok(batches)
+/// Returns the batches in `bytes` and how many bytes at the start are good
+/// records. See the top of this file for what happens to the rest.
+fn read_records(bytes: &[u8]) -> Result<(Vec<Vec<Trade>>, usize), Error> {
+    let mut batches = Vec::new();
+    let mut pos = 0;
+    while let Some(payload) = record_payload(&bytes[pos..]) {
+        batches.push(deserialize_trades(payload));
+        pos += HEADER_LEN + payload.len();
     }
+    // Eight zero bytes are a good record of no trades. That proves nothing.
+    let is_record = |at| record_payload(&bytes[at..]).is_some_and(|p| !p.is_empty());
+    if (pos + 1..bytes.len()).any(is_record) {
+        return Err(Error::WalDamaged { offset: pos });
+    }
+    Ok((batches, pos))
+}
+
+/// The payload of the record that `bytes` starts with, if it is whole.
+fn record_payload(bytes: &[u8]) -> Option<&[u8]> {
+    let (header, rest) = bytes.split_at_checked(HEADER_LEN)?;
+    let int = |at: usize| u32::from_le_bytes(std::array::from_fn(|i| header[at + i]));
+    let len = int(0) as usize;
+    let payload = rest.get(..len)?;
+    (len.is_multiple_of(TRADE_WIRE_SIZE) && crc32fast::hash(payload) == int(4)).then_some(payload)
 }
 
 // ── Serialization ─────────────────────────────────────────────────────────────
@@ -246,88 +220,27 @@ pub fn serialize_trades(trades: &[Trade]) -> Vec<u8> {
     buf
 }
 
-/// Deserializes a WAL payload back into trades.
-///
-/// Returns `Error::WalTruncated` if the payload length is not a multiple of
-/// `TRADE_WIRE_SIZE`.
-pub fn deserialize_trades(payload: &[u8]) -> Result<Vec<Trade>, Error> {
-    if !payload.len().is_multiple_of(TRADE_WIRE_SIZE) {
-        return Err(Error::WalTruncated {
-            offset: 0,
-            need: TRADE_WIRE_SIZE,
-            have: payload.len() % TRADE_WIRE_SIZE,
-        });
-    }
+/// Reads back what `serialize_trades` wrote.
+fn deserialize_trades(payload: &[u8]) -> Vec<Trade> {
+    let (trades, _) = payload.as_chunks::<TRADE_WIRE_SIZE>();
+    trades
+        .iter()
+        .map(|t| Trade {
+            symbol: u32::from_le_bytes(bytes_at(t, 0)),
+            ts: i64::from_le_bytes(bytes_at(t, 4)),
+            price: Decimal64 {
+                mantissa: i64::from_le_bytes(bytes_at(t, 12)),
+                exponent: t[20] as i8,
+            },
+            size: u64::from_le_bytes(bytes_at(t, 21)),
+            side: Side::from_u8(t[29]),
+            trade_id: u64::from_le_bytes(bytes_at(t, 30)),
+        })
+        .collect()
+}
 
-    let n = payload.len() / TRADE_WIRE_SIZE;
-    let mut trades = Vec::with_capacity(n);
-    let mut pos = 0;
-
-    for _ in 0..n {
-        // Each read is bounds-checked by the % TRADE_WIRE_SIZE guard above —
-        // all slices are within the payload allocation.
-        let symbol = u32::from_le_bytes([
-            payload[pos],
-            payload[pos + 1],
-            payload[pos + 2],
-            payload[pos + 3],
-        ]);
-        let ts = i64::from_le_bytes([
-            payload[pos + 4],
-            payload[pos + 5],
-            payload[pos + 6],
-            payload[pos + 7],
-            payload[pos + 8],
-            payload[pos + 9],
-            payload[pos + 10],
-            payload[pos + 11],
-        ]);
-        let mantissa = i64::from_le_bytes([
-            payload[pos + 12],
-            payload[pos + 13],
-            payload[pos + 14],
-            payload[pos + 15],
-            payload[pos + 16],
-            payload[pos + 17],
-            payload[pos + 18],
-            payload[pos + 19],
-        ]);
-        let exponent = payload[pos + 20] as i8;
-        let size = u64::from_le_bytes([
-            payload[pos + 21],
-            payload[pos + 22],
-            payload[pos + 23],
-            payload[pos + 24],
-            payload[pos + 25],
-            payload[pos + 26],
-            payload[pos + 27],
-            payload[pos + 28],
-        ]);
-        let side = Side::from_u8(payload[pos + 29]);
-        let trade_id = u64::from_le_bytes([
-            payload[pos + 30],
-            payload[pos + 31],
-            payload[pos + 32],
-            payload[pos + 33],
-            payload[pos + 34],
-            payload[pos + 35],
-            payload[pos + 36],
-            payload[pos + 37],
-        ]);
-
-        trades.push(Trade {
-            symbol: symbol as SymbolId,
-            ts,
-            price: Decimal64 { mantissa, exponent },
-            size,
-            side,
-            trade_id,
-        });
-
-        pos += TRADE_WIRE_SIZE;
-    }
-
-    Ok(trades)
+fn bytes_at<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    std::array::from_fn(|i| bytes[at + i])
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -336,7 +249,6 @@ pub fn deserialize_trades(payload: &[u8]) -> Result<Vec<Trade>, Error> {
 mod tests {
     use super::*;
     use format::dz::Decimal64;
-    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static CTR: AtomicU64 = AtomicU64::new(0);
@@ -376,7 +288,7 @@ mod tests {
         let trades: Vec<Trade> = (0..100).map(sample_trade).collect();
         let payload = serialize_trades(&trades);
         assert_eq!(payload.len(), 100 * TRADE_WIRE_SIZE);
-        let decoded = deserialize_trades(&payload).unwrap();
+        let decoded = deserialize_trades(&payload);
         assert_eq!(decoded.len(), trades.len());
         for (a, b) in trades.iter().zip(decoded.iter()) {
             assert_eq!(a.symbol, b.symbol);
@@ -387,28 +299,32 @@ mod tests {
         }
     }
 
+    /// Trade ids of each batch in the log.
+    fn batches(f: &NamedTempFile) -> Vec<Vec<u64>> {
+        let (_, batches) = Wal::open(f.path(), FsyncPolicy::Never).unwrap();
+        let ids = |batch: Vec<Trade>| batch.iter().map(|t| t.trade_id).collect();
+        batches.into_iter().map(ids).collect()
+    }
+
+    fn append(f: &NamedTempFile, ids: std::ops::Range<u64>) {
+        let (mut wal, _) = Wal::open(f.path(), FsyncPolicy::EveryWrite).unwrap();
+        let trades: Vec<Trade> = ids.map(sample_trade).collect();
+        wal.append(&trades).unwrap();
+    }
+
     #[test]
-    fn wal_append_and_recover() {
+    fn a_reopened_log_has_every_batch() {
         let f = NamedTempFile::new();
-        let trades: Vec<Trade> = (0..50).map(sample_trade).collect();
-        {
-            let mut wal = Wal::open(f.path(), FsyncPolicy::Never).unwrap();
-            wal.append(&trades[..25]).unwrap();
-            wal.append(&trades[25..]).unwrap();
-            assert!(wal.bytes_written() > 0);
-        }
-        let recovered = Wal::recover(f.path()).unwrap();
-        assert_eq!(recovered.len(), 2);
-        assert_eq!(recovered[0].len(), 25);
-        assert_eq!(recovered[1].len(), 25);
-        assert_eq!(recovered[0][0].trade_id, 0);
-        assert_eq!(recovered[1][24].trade_id, 49);
+        assert!(batches(&f).is_empty());
+        append(&f, 0..3);
+        append(&f, 3..5);
+        assert_eq!(batches(&f), [vec![0, 1, 2], vec![3, 4]]);
     }
 
     #[test]
     fn bytes_written_tracks_correctly() {
         let f = NamedTempFile::new();
-        let mut wal = Wal::open(f.path(), FsyncPolicy::Never).unwrap();
+        let (mut wal, _) = Wal::open(f.path(), FsyncPolicy::Never).unwrap();
         assert_eq!(wal.bytes_written(), 0);
         let trades: Vec<Trade> = (0..10).map(sample_trade).collect();
         wal.append(&trades).unwrap();
@@ -419,64 +335,76 @@ mod tests {
     }
 
     #[test]
-    fn recover_from_missing_file() {
-        let result =
-            Wal::recover(std::env::temp_dir().join("tickdb_no_such_wal_xyzzy_99.wal")).unwrap();
-        assert!(result.is_empty());
+    fn a_crash_during_an_append_loses_that_append_only() {
+        let f = NamedTempFile::new();
+        append(&f, 0..2);
+        let last = std::fs::read(f.path()).unwrap().len();
+        append(&f, 2..4);
+        let whole = std::fs::read(f.path()).unwrap();
+
+        let mut torn = Vec::new();
+        for at in last..whole.len() {
+            // The file ends early.
+            torn.push(whole[..at].to_vec());
+            // It has its full length, but not all of the data arrived: the
+            // end is missing, or the beginning, or one byte is wrong.
+            let mut end = whole.clone();
+            end[at..].fill(0);
+            torn.push(end);
+            let mut start = whole.clone();
+            start[last..=at].fill(0);
+            torn.push(start);
+            let mut one = whole.clone();
+            one[at] ^= 0x10;
+            torn.push(one);
+        }
+        for bytes in torn.into_iter().filter(|bytes| *bytes != whole) {
+            std::fs::write(f.path(), &bytes).unwrap();
+            // Eight zero bytes read as an empty batch, which does no harm.
+            let read = |f| -> Vec<u64> { batches(f).concat() };
+            assert_eq!(read(&f), [0, 1], "{bytes:?}");
+            // The next append can be read back, too.
+            append(&f, 4..6);
+            assert_eq!(read(&f), [0, 1, 4, 5], "{bytes:?}");
+        }
     }
 
     #[test]
-    fn recover_tolerates_truncated_final_record() {
+    fn damage_before_the_last_record_is_an_error() {
         let f = NamedTempFile::new();
-        let trades: Vec<Trade> = (0..10).map(sample_trade).collect();
-        {
-            let mut wal = Wal::open(f.path(), FsyncPolicy::Never).unwrap();
-            wal.append(&trades).unwrap();
+        append(&f, 0..2);
+        let last = std::fs::read(f.path()).unwrap().len();
+        append(&f, 2..4);
+        let whole = std::fs::read(f.path()).unwrap();
+        for bit in 0..last * 8 {
+            let mut bad = whole.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            std::fs::write(f.path(), &bad).unwrap();
+            assert!(
+                matches!(
+                    Wal::open(f.path(), FsyncPolicy::Never),
+                    Err(Error::WalDamaged { offset: 0 })
+                ),
+                "bit {bit}"
+            );
+            assert_eq!(std::fs::read(f.path()).unwrap(), bad, "file changed");
         }
-        // Append a partial header to simulate crash mid-write.
-        {
-            let mut file = OpenOptions::new().append(true).open(f.path()).unwrap();
-            file.write_all(&[0x00, 0x01, 0x02]).unwrap();
-        }
-        let recovered = Wal::recover(f.path()).unwrap();
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].len(), 10);
     }
 
     #[test]
-    fn corrupt_crc_returns_error() {
+    fn after_a_failed_append_nothing_is_written_until_the_log_is_emptied() {
         let f = NamedTempFile::new();
-        let trades: Vec<Trade> = (0..5).map(sample_trade).collect();
-        {
-            let mut wal = Wal::open(f.path(), FsyncPolicy::Never).unwrap();
-            wal.append(&trades).unwrap();
-        }
-        // Flip a payload byte.
-        let mut data = std::fs::read(f.path()).unwrap();
-        data[9] ^= 0xFF;
-        std::fs::write(f.path(), data).unwrap();
-        assert!(matches!(Wal::recover(f.path()), Err(Error::WalCrc { .. })));
-    }
+        append(&f, 0..1);
+        let (mut wal, _) = Wal::open(f.path(), FsyncPolicy::EveryWrite).unwrap();
+        let trades = [sample_trade(1)];
 
-    #[test]
-    fn wal_truncate_and_reuse() {
-        let f = NamedTempFile::new();
-        let trades: Vec<Trade> = (0..5).map(sample_trade).collect();
-        let mut wal = Wal::open(f.path(), FsyncPolicy::Never).unwrap();
-        wal.append(&trades).unwrap();
+        let writable = std::mem::replace(&mut wal.file, File::open(f.path()).unwrap());
+        assert!(matches!(wal.append(&trades), Err(Error::Io(_))));
+        wal.file = writable;
+        assert!(matches!(wal.append(&trades), Err(Error::WalBroken)));
+
         wal.truncate().unwrap();
         wal.append(&trades).unwrap();
-        let recovered = Wal::recover(f.path()).unwrap();
-        assert_eq!(recovered.len(), 1);
-    }
-
-    #[test]
-    fn every_n_ms_policy_compiles_and_runs() {
-        let f = NamedTempFile::new();
-        let trades: Vec<Trade> = (0..5).map(sample_trade).collect();
-        let mut wal = Wal::open(f.path(), FsyncPolicy::EveryNMs(50)).unwrap();
-        wal.append(&trades).unwrap();
-        let recovered = Wal::recover(f.path()).unwrap();
-        assert_eq!(recovered[0].len(), 5);
+        assert_eq!(batches(&f), [[1]]);
     }
 }
