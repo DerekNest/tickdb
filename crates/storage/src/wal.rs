@@ -222,8 +222,9 @@ pub fn serialize_trades(trades: &[Trade]) -> Vec<u8> {
 
 /// Reads back what `serialize_trades` wrote.
 fn deserialize_trades(payload: &[u8]) -> Vec<Trade> {
-    payload
-        .chunks_exact(TRADE_WIRE_SIZE)
+    let (trades, _) = payload.as_chunks::<TRADE_WIRE_SIZE>();
+    trades
+        .iter()
         .map(|t| Trade {
             symbol: u32::from_le_bytes(bytes_at(t, 0)),
             ts: i64::from_le_bytes(bytes_at(t, 4)),
