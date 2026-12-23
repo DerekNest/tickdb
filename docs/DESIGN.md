@@ -102,7 +102,7 @@ What can be lost: a batch whose `ingest()` had not returned, and with a policy o
 
 The tests stop a flush and a compaction at every step that touches the disk, and cut, zero and change the last WAL record at every byte.
 
-**Bugs found here on December 22, 2026.** All of them were older, and the earlier crash tests missed them because they only ever stopped between two operations:
+**Bugs found here on December 22, 2026.** All of them were older. The earlier crash tests missed the first three because they only ever stopped between two operations:
 
 - What a crash left of a WAL record stayed in the file, and new records went after it. The next start failed, and the acknowledged writes behind the bad record could not be read.
 - Compaction saved the manifest twice, first without the old segments and then with the new one. A crash in between lost the whole date.
