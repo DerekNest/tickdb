@@ -1,0 +1,70 @@
+name: Benchmark
+
+# Runs the benchmark against DuckDB on GitHub's own machines, so that anyone can
+# repeat it and see the raw output. Shared machines are noisy: each one runs
+# everything three times, taking turns between tickdb and DuckDB.
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: Day of BTCUSDT trades to download from Binance
+        default: "2026-12-15"
+  push:
+    branches: ["bench/**"]
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install duckdb==1.5.4 polars pyarrow pytz
+
+      - name: Get the data
+        run: |
+          ./bench/download.sh --date "${{ inputs.date || '2026-12-15' }}"
+          python3 bench/gen_synthetic.py 2000000 42 > bench/data/synthetic.csv
+
+      - name: Default threads, 3 runs on each dataset
+        run: |
+          for run in 1 2 3; do
+            for csv in bench/data/*.csv; do
+              ./bench/run_benchmarks.sh "$csv" BTCUSDT 2>&1 | tee -a default.txt
+            done
+          done
+
+      - name: One thread each, 3 runs on each dataset
+        env:
+          TICKDB_QUERY_THREADS: 1
+          DUCKDB_THREADS: 1
+        run: |
+          for run in 1 2 3; do
+            for csv in bench/data/*.csv; do
+              ./bench/run_benchmarks.sh "$csv" BTCUSDT 2>&1 | tee -a one-thread.txt
+            done
+          done
+
+      - name: Summary
+        run: |
+          for f in default one-thread; do
+            echo "### $f"
+            echo '```'
+            grep -E 'machine:|dataset:|rows/sec\)$|bytes_per_trade|ingested|_warm:' $f.txt || true
+            echo '```'
+          done >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: "*.txt"
