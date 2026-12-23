@@ -225,7 +225,10 @@ impl SegmentWriter {
     /// call's compressed bytes, for a moment.
     pub fn add_trades(&mut self, symbol_id: SymbolId, trades: &[Trade]) -> Result<(), Error> {
         // Split into BLOCK_ROWS-sized chunks; the last chunk may be short.
-        let chunks: Vec<&[Trade]> = trades.chunks(BLOCK_ROWS).collect();
+        let mut chunks: Vec<&[Trade]> = Vec::with_capacity(trades.len() / BLOCK_ROWS + 1);
+        for chunk in trades.chunks(BLOCK_ROWS) {
+            split_by_exponent(chunk, &mut chunks);
+        }
         let compression = self.compression;
         let encoded = map_in_order(&chunks, self.threads, |chunk| {
             encode_block(symbol_id, chunk, compression)
@@ -288,6 +291,20 @@ impl SegmentWriter {
         self.buf.extend_from_slice(MAGIC);
 
         Ok(self.buf)
+    }
+}
+
+/// Adds `trades` to `chunks` in pieces whose prices can each be stored
+/// exactly. A block has one price exponent, so prices like 4.6e18 and 0.12345
+/// cannot be in the same one. Real prices of one symbol always can, and then
+/// this is one pass over them and one piece.
+fn split_by_exponent<'t>(trades: &'t [Trade], chunks: &mut Vec<&'t [Trade]>) {
+    if trades.len() <= 1 || dz::fits_one_exponent(trades.iter().map(|t| t.price)) {
+        chunks.push(trades);
+    } else {
+        let (first, second) = trades.split_at(trades.len() / 2);
+        split_by_exponent(first, chunks);
+        split_by_exponent(second, chunks);
     }
 }
 
@@ -369,16 +386,18 @@ fn encode_block(
     let min_ts = ts_vals.iter().copied().fold(i64::MAX, i64::min);
     let max_ts = ts_vals.iter().copied().fold(i64::MIN, i64::max);
 
-    // Price zone map uses the common exponent determined during encode.
-    // We read that exponent back from the encoded price header (byte[1]).
-    // If the fallback path was used, exponent is 0 (a safe default for pruning).
-    let block_exponent = if price_bytes.is_empty() {
-        0i8
-    } else {
-        price_bytes[1] as i8
-    };
-    let min_price = prices.iter().map(|p| p.mantissa).min().unwrap_or(0);
-    let max_price = prices.iter().map(|p| p.mantissa).max().unwrap_or(0);
+    // The price zone map is at the common exponent, like the column itself.
+    // (A raw mantissa says nothing on its own when exponents are mixed.)
+    let block_exponent = dz::column_exponent(&price_bytes);
+    let mut min_price = i64::MAX;
+    let mut max_price = i64::MIN;
+    for mantissa in prices
+        .iter()
+        .filter_map(|&p| dz::rescale(p, block_exponent))
+    {
+        min_price = min_price.min(mantissa);
+        max_price = max_price.max(mantissa);
+    }
 
     // ── Block metadata, except where the block will sit in the file ──────
     let byte_len = compressed_body.len() as u32;
@@ -558,17 +577,7 @@ impl SegmentReader {
         let side = read_column_range(&body, &mut pos)?;
         let trade_id = read_column_range(&body, &mut pos)?;
 
-        // Common exponent from the price section's header (byte 1).
-        //
-        // Note: on dz's f64-XOR fallback path that byte is 0, while
-        // `dz::decode` returns mantissas at exponent -8. This is how the
-        // reader has always behaved; it is kept as is here.
-        let price_bytes = &body[price.clone()];
-        let exponent = if price_bytes.len() >= 2 {
-            price_bytes[1] as i8
-        } else {
-            0
-        };
+        let exponent = dz::column_exponent(&body[price.clone()]);
 
         Ok(RawBlock {
             symbol_id: meta.symbol_id,
@@ -1100,11 +1109,7 @@ mod tests {
         let size = size_col::decode(size_bytes, n)?;
         let side_raw = rle::decode(side_bytes, n)?;
         let trade_id = size_col::decode(trade_id_bytes, n)?;
-        let exponent = if price_bytes.len() >= 2 {
-            price_bytes[1] as i8
-        } else {
-            0
-        };
+        let exponent = dz::column_exponent(price_bytes);
         let price_mantissa: Vec<i64> = prices.iter().map(|p| p.mantissa).collect();
 
         Ok(ColumnBatch {
@@ -1188,47 +1193,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fallback_price_path_keeps_old_exponent() {
-        // Rescaling i64::MAX / 2 from exponent 0 to -5 overflows, so dz
-        // falls back to its f64-XOR path. The reader has always reported
-        // exponent 0 for such a block (the header byte), while the decoded
-        // mantissas are at exponent -8. read_block must not change that.
-        let trades = vec![
-            Trade {
+    /// Two prices that cannot share an exponent: rescaling i64::MAX / 2 from
+    /// exponent 0 to -5 overflows.
+    fn far_apart_prices() -> Vec<Trade> {
+        [(i64::MAX / 2, 0), (12_345, -5)]
+            .iter()
+            .zip(1u64..)
+            .map(|(&(mantissa, exponent), i)| Trade {
                 symbol: 1,
-                ts: 1,
-                price: Decimal64 {
-                    mantissa: i64::MAX / 2,
-                    exponent: 0,
-                },
-                size: 1,
+                ts: i as i64,
+                price: Decimal64 { mantissa, exponent },
+                size: i,
                 side: Side::Buy,
-                trade_id: 1,
-            },
-            Trade {
-                symbol: 1,
-                ts: 2,
-                price: Decimal64 {
-                    mantissa: 12_345,
-                    exponent: -5,
-                },
-                size: 2,
-                side: Side::Sell,
-                trade_id: 2,
-            },
-        ];
-        let mut writer = SegmentWriter::new(0, COMPRESS_NONE);
-        writer.add_trades(1, &trades).unwrap();
-        let reader = SegmentReader::open(writer.finish(&make_dict(&[(1, "F")])).unwrap()).unwrap();
-        let meta = &reader.block_index[0];
+                trade_id: i,
+            })
+            .collect()
+    }
 
-        let old = old_decode_block(&reader, meta).unwrap();
-        let new = reader.read_block(meta).unwrap().decode_all().unwrap();
-        assert_same_batch(&old, &new);
-        assert_eq!(new.exponent, 0);
-        // 0.12345 at exponent -8.
-        assert_eq!(new.price_mantissa[1], 12_345_000);
+    #[test]
+    fn prices_far_apart_go_into_separate_exact_blocks() {
+        let mut writer = SegmentWriter::new(0, COMPRESS_NONE);
+        writer.add_trades(1, &far_apart_prices()).unwrap();
+        let reader = SegmentReader::open(writer.finish(&make_dict(&[(1, "F")])).unwrap()).unwrap();
+
+        let prices: Vec<(i64, i8)> = reader
+            .block_index
+            .iter()
+            .map(|meta| reader.read_block(meta).unwrap().decode_all().unwrap())
+            .map(|batch| (batch.price_mantissa[0], batch.exponent))
+            .collect();
+        assert_eq!(prices, [(i64::MAX / 2, 0), (12_345, -5)]);
+    }
+
+    #[test]
+    fn fallback_blocks_in_old_files_read_with_their_real_exponent() {
+        // Until December 2026 the writer put such prices into one block, on
+        // dz's f64-XOR path, and the reader reported exponent 0 for mantissas
+        // that are at exponent -8: 0.12345 came back as 12345000.
+        let mut writer = SegmentWriter::new(0, COMPRESS_NONE);
+        writer.append_block(encode_block(1, &far_apart_prices(), COMPRESS_NONE).unwrap());
+        let reader = SegmentReader::open(writer.finish(&make_dict(&[(1, "F")])).unwrap()).unwrap();
+        let batch = reader
+            .read_block(&reader.block_index[0])
+            .unwrap()
+            .decode_all()
+            .unwrap();
+        assert_eq!((batch.price_mantissa[1], batch.exponent), (12_345_000, -8));
     }
 
     #[test]
