@@ -2,16 +2,22 @@
 //!
 //! - `hardstate.json`: the term, the vote and the snapshot boundary. Small, and
 //!   replaced as a whole when one of them changes.
-//! - `raft.log`: the log entries, one frame each, all integers little-endian:
+//! - `raft.log`: the log entries, in records, all integers little-endian:
 //!
 //! ```text
-//! [len: u32] [crc32: u32] [term: u64] [index: u64] [payload: len bytes]
+//! record: [len: u32] [crc32 of the entries: u32] [crc32 of the 8 bytes before: u32] [entries: len bytes]
+//! entry:  [term: u64] [index: u64] [len: u32] [payload: len bytes]
 //! ```
 //!
-//! The checksum covers term, index and payload. New entries are appended, so
-//! saving a write costs the same however long the log is. The file is replaced
-//! as a whole only when entries go away: a new leader overwrote uncommitted
-//! ones, or the log was compacted.
+//! New entries are appended as one record, so saving a write costs the same
+//! however long the log is. The file is replaced as a whole only when entries
+//! go away: a new leader overwrote uncommitted ones, or the log was compacted.
+//!
+//! An append is synced before anyone is told about it, so a crash can only
+//! damage the last record. That one is dropped, whatever is left of it. If
+//! there is a good record after a bad one, something else damaged the file, and
+//! the node refuses to start. (Damage to the last record that comes later
+//! looks the same as a crash. No checksum can tell them apart.)
 //!
 //! Before December 22, 2026 the entries were inside `hardstate.json`, which was
 //! rewritten for every one of them. Such a file is still read.
@@ -24,7 +30,8 @@ use tokio::io::AsyncWriteExt;
 
 use raft::{Entry, HardState, LogIndex, Term};
 
-const FRAME_HEADER_LEN: usize = 4 + 4 + 8 + 8;
+const RECORD_HEADER_LEN: usize = 4 + 4 + 4;
+const ENTRY_HEADER_LEN: usize = 8 + 8 + 4;
 
 pub struct RaftStore {
     dir: PathBuf,
@@ -81,8 +88,8 @@ impl RaftStore {
             .append(true)
             .open(&path)
             .await?;
-        // Drop a frame that a crash cut short, so that the next one follows
-        // the last whole one.
+        // Drop what a crash left of the last record, so that the next one
+        // follows the last whole one.
         file.set_len(intact as u64).await?;
         file.sync_all().await?;
         let mut store = RaftStore {
@@ -128,7 +135,7 @@ impl RaftStore {
         };
         match added {
             Some(entries) => {
-                self.file.write_all(&frames(entries)?).await?;
+                self.file.write_all(&record(entries)?).await?;
                 self.file.flush().await?;
                 self.file.sync_data().await?;
             }
@@ -140,7 +147,11 @@ impl RaftStore {
 
     async fn replace_log(&mut self, log: &[Entry]) -> Result<()> {
         let path = self.dir.join("raft.log");
-        write_atomic(&path, &frames(log)?).await?;
+        let mut bytes = Vec::new();
+        for entry in log.chunks(1) {
+            bytes.extend(record(entry)?);
+        }
+        write_atomic(&path, &bytes).await?;
         self.file = OpenOptions::new().append(true).open(&path).await?;
         Ok(())
     }
@@ -156,59 +167,73 @@ impl Saved {
     }
 }
 
-fn frames(entries: &[Entry]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+fn record(entries: &[Entry]) -> Result<Vec<u8>> {
+    let too_big = |_| Error::new(ErrorKind::InvalidInput, "raft log record over 4 GiB");
+    let mut out = vec![0; RECORD_HEADER_LEN];
     for e in entries {
-        let len = u32::try_from(e.payload.len())
-            .map_err(|_| Error::new(ErrorKind::InvalidInput, "raft log entry over 4 GiB"))?;
-        out.extend_from_slice(&len.to_le_bytes());
-        let crc_at = out.len();
-        out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&e.term.to_le_bytes());
         out.extend_from_slice(&e.index.to_le_bytes());
+        let len = u32::try_from(e.payload.len()).map_err(too_big)?;
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&e.payload);
-        let crc = crc32fast::hash(&out[crc_at + 4..]);
-        out[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
     }
+    let (header, body) = out.split_at_mut(RECORD_HEADER_LEN);
+    let len = u32::try_from(body.len()).map_err(too_big)?;
+    header[..4].copy_from_slice(&len.to_le_bytes());
+    header[4..8].copy_from_slice(&crc32fast::hash(body).to_le_bytes());
+    let crc = crc32fast::hash(&header[..8]);
+    header[8..].copy_from_slice(&crc.to_le_bytes());
     Ok(out)
 }
 
-/// Reads whole frames from the start of `bytes`. Returns the entries and how
-/// many bytes they took.
-///
-/// A crash can cut the last frame short or leave only part of its bytes on
-/// disk. Nobody was told that entry was saved, so it is left out. A bad frame
-/// with more frames after it is damage, and an error. (One case slips through:
-/// if the damage makes a frame's length reach past the end of the file, it
-/// looks like a frame that was cut short.)
+/// Returns the entries in `bytes` and how many bytes at the start are whole
+/// records. See the top of this file for what happens to the rest.
 fn read_log(bytes: &[u8]) -> Result<(Vec<Entry>, usize)> {
     let mut entries = Vec::new();
     let mut pos = 0;
-    while let Some(header) = bytes[pos..].first_chunk::<FRAME_HEADER_LEN>() {
-        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        let end = pos + FRAME_HEADER_LEN + len;
-        let Some(checked) = bytes.get(pos + 8..end) else {
-            break;
-        };
-        if crc32fast::hash(checked) != crc {
-            if end == bytes.len() {
-                break;
-            }
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                format!("raft.log is damaged at byte {pos}"),
-            ));
+    while let Some(mut body) = record_body(&bytes[pos..]) {
+        pos += RECORD_HEADER_LEN + body.len();
+        while !body.is_empty() {
+            let (entry, rest) = read_entry(body).ok_or_else(|| damaged(pos))?;
+            entries.push(entry);
+            body = rest;
         }
-        let int = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| checked[at + i]));
-        entries.push(Entry {
-            term: int(0),
-            index: int(8),
-            payload: checked[16..].to_vec(),
-        });
-        pos = end;
+    }
+    if (pos + 1..bytes.len()).any(|at| record_body(&bytes[at..]).is_some()) {
+        return Err(damaged(pos));
     }
     Ok((entries, pos))
+}
+
+fn damaged(pos: usize) -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        format!("raft.log is damaged near byte {pos}"),
+    )
+}
+
+/// The entries of the record that `bytes` starts with, if it is whole.
+fn record_body(bytes: &[u8]) -> Option<&[u8]> {
+    let (header, rest) = bytes.split_at_checked(RECORD_HEADER_LEN)?;
+    let int = |at: usize| u32::from_le_bytes(std::array::from_fn(|i| header[at + i]));
+    if crc32fast::hash(&header[..8]) != int(8) {
+        return None;
+    }
+    let body = rest.get(..int(0) as usize)?;
+    (crc32fast::hash(body) == int(4)).then_some(body)
+}
+
+fn read_entry(bytes: &[u8]) -> Option<(Entry, &[u8])> {
+    let (header, rest) = bytes.split_at_checked(ENTRY_HEADER_LEN)?;
+    let int = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| header[at + i]));
+    let len = u32::from_le_bytes(std::array::from_fn(|i| header[16 + i]));
+    let (payload, rest) = rest.split_at_checked(len as usize)?;
+    let entry = Entry {
+        term: int(0),
+        index: int(8),
+        payload: payload.to_vec(),
+    };
+    Some((entry, rest))
 }
 
 pub(crate) async fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -291,51 +316,73 @@ mod tests {
         store.save(state(log.clone())).await.unwrap();
         let after = std::fs::read(dir.log()).unwrap();
         assert_eq!(after[..before.len()], before);
-        let one_frame = FRAME_HEADER_LEN + log[100].payload.len();
-        assert_eq!(after.len(), before.len() + one_frame);
+        assert_eq!(
+            after.len(),
+            before.len() + record(&log[100..]).unwrap().len()
+        );
 
         assert_eq!(RaftStore::open(&dir.0).await.unwrap().1, state(log));
     }
 
-    #[tokio::test]
-    async fn a_log_cut_short_anywhere_in_its_last_entry_keeps_the_others() {
-        let dir = TempDir::new();
+    /// A log of three entries, the last two of them written as one record.
+    /// Returns the entries, the file and where the last record starts.
+    async fn three_entries(dir: &TempDir) -> (Vec<Entry>, Vec<u8>, usize) {
         let log: Vec<Entry> = (1..=3).map(|i| entry(i, 1)).collect();
         let (mut store, _) = RaftStore::open(&dir.0).await.unwrap();
+        store.save(state(log[..1].to_vec())).await.unwrap();
+        let last = std::fs::read(dir.log()).unwrap().len();
         store.save(state(log.clone())).await.unwrap();
-        let whole = std::fs::read(dir.log()).unwrap();
-        let last = FRAME_HEADER_LEN + log[2].payload.len();
+        let bytes = std::fs::read(dir.log()).unwrap();
+        (log, bytes, last)
+    }
 
-        for cut in 1..=last {
-            std::fs::write(dir.log(), &whole[..whole.len() - cut]).unwrap();
+    #[tokio::test]
+    async fn a_crash_during_an_append_loses_that_append_only() {
+        let dir = TempDir::new();
+        let (log, whole, last) = three_entries(&dir).await;
+
+        let mut torn = Vec::new();
+        for at in last..whole.len() {
+            // The file ends early.
+            torn.push(whole[..at].to_vec());
+            // It has its full length, but not all of the data arrived: the
+            // end is missing, or the beginning, or one byte is wrong.
+            let mut end = whole.clone();
+            end[at..].fill(0);
+            torn.push(end);
+            let mut start = whole.clone();
+            start[last..=at].fill(0);
+            torn.push(start);
+            let mut one = whole.clone();
+            one[at] ^= 0x10;
+            torn.push(one);
+        }
+        for bytes in torn {
+            std::fs::write(dir.log(), &bytes).unwrap();
             let (mut store, read) = RaftStore::open(&dir.0).await.unwrap();
-            assert_eq!(read, state(log[..2].to_vec()), "{cut} bytes missing");
+            if bytes == whole {
+                continue; // what was zeroed was zero already
+            }
+            assert_eq!(read, state(log[..1].to_vec()), "{bytes:?}");
             // And the log goes on properly from there.
             store.save(state(log.clone())).await.unwrap();
             assert_eq!(std::fs::read(dir.log()).unwrap(), whole);
         }
-        // The right length, but the last bytes never reached the disk.
-        let mut zeros = whole.clone();
-        zeros[whole.len() - 5..].fill(0);
-        std::fs::write(dir.log(), &zeros).unwrap();
-        let (_, read) = RaftStore::open(&dir.0).await.unwrap();
-        assert_eq!(read, state(log[..2].to_vec()));
     }
 
     #[tokio::test]
-    async fn damage_is_an_error_and_not_a_fresh_start() {
+    async fn damage_before_the_last_record_is_an_error_and_not_a_fresh_start() {
         let dir = TempDir::new();
-        let (mut store, _) = RaftStore::open(&dir.0).await.unwrap();
-        let log = (1..=3).map(|i| entry(i, 1)).collect();
-        store.save(state(log)).await.unwrap();
+        let (_, whole, last) = three_entries(&dir).await;
+        for bit in 0..last * 8 {
+            let mut bad = whole.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            std::fs::write(dir.log(), &bad).unwrap();
+            assert!(RaftStore::open(&dir.0).await.is_err(), "bit {bit}");
+            assert_eq!(std::fs::read(dir.log()).unwrap(), bad, "file changed");
+        }
 
-        let good = std::fs::read(dir.log()).unwrap();
-        let mut bad = good.clone();
-        bad[FRAME_HEADER_LEN + 2] ^= 1; // in the first entry's payload
-        std::fs::write(dir.log(), bad).unwrap();
-        assert!(RaftStore::open(&dir.0).await.is_err());
-
-        std::fs::write(dir.log(), good).unwrap();
+        std::fs::write(dir.log(), whole).unwrap();
         std::fs::write(dir.0.join("hardstate.json"), "{").unwrap();
         assert!(RaftStore::open(&dir.0).await.is_err());
     }
