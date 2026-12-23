@@ -98,3 +98,7 @@ jobs:
       - name: Fuzz rle (60s)
         run: cargo fuzz run fuzz_rle -- -max_total_time=60
         working-directory: fuzz
+
+      - name: Fuzz delta (60s)
+        run: cargo fuzz run fuzz_delta -- -max_total_time=60
+        working-directory: fuzz

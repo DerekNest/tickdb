@@ -1,6 +1,73 @@
-## results (2,000,000 rows, 2 runs, 2026-12-01, commit 76818f0)
+## results on real trades (format version 2, 2026-12-22, commit b01130e)
 
-one machine, one synthetic dataset, two runs. nothing here says how tickdb does on other hardware or on real data. the step-by-step record of how these numbers were reached, including the attempts that were dropped, is in `docs/PERF_LOG.md`. the machine and the profile that started the work are in `docs/PERF_PLAN.md`.
+every trade in BTCUSDT on binance on december 15, 2026: 1,890,915 of them. run on github's own machines, so anyone can repeat it: the workflow is `.github/workflows/bench.yml` and these numbers are [this run](https://github.com/DerekNest/tickdb/actions/runs/51248085484). each machine has 4 cores. duckdb is 1.5.4 and reads the same trades from parquet with zstd. its ohlcv sql is the fastest correct one i found. every cell is the median of 3 runs, each itself a median of 10 warm executions, in milliseconds. the 3 runs were within 5% of each other.
+
+### queries, 4 threads on each side
+
+| query | tickdb, arm | duckdb, arm | tickdb, x86 | duckdb, x86 | |
+|---|---|---|---|---|---|
+| ohlcv 1-min bars | 12.0 | 24.9 | 15.5 | 35.5 | tickdb 2.1x and 2.3x faster |
+| top 10 by volume | 6.6 | 8.3 | 8.7 | 10.6 | tickdb 1.2-1.3x faster |
+| vwap full range | 7.0 | 7.4 | 9.3 | 9.7 | about even |
+
+polars does the vwap in 7.4 ms on arm and 7.5 on x86, so on x86 it beats both.
+
+### one thread on each side
+
+| query | tickdb, arm | duckdb, arm | tickdb, x86 | duckdb, x86 | |
+|---|---|---|---|---|---|
+| ohlcv 1-min bars | 43.1 | 80.1 | 48.5 | 71.9 | tickdb 1.9x and 1.5x faster |
+| top 10 by volume | 20.5 | 27.1 | 23.5 | 23.2 | tickdb 1.3x faster on arm, even on x86 |
+| vwap full range | 25.5 | 26.7 | 28.6 | 25.0 | even on arm, duckdb 1.1x faster on x86 |
+
+### storage
+
+| | real trades | synthetic trades |
+|---|---|---|
+| tickdb, version 2 | **3.06** bytes/trade | **2.74** |
+| parquet, tuned | 3.99 | 3.18 |
+| parquet as duckdb writes it from the csv | 6.72 | 8.13 |
+| tickdb, version 1 | 8.03 | 6.50 |
+
+all with zstd at level 3. "tuned" means prices, sizes and times stored as integers in parquet's v2 encodings, which is the smallest parquet i got at that level. at level 19 it's 3.89.
+
+**version 1 was bigger than parquet on real trades.** i had only ever measured it on the synthetic ones, where it came out 20% smaller, and published that. the synthetic prices are written with two decimals and not eight, and the synthetic trades arrive at a steady rate. both happen to suit version 1. what changed in version 2 and why is in `docs/DESIGN.md`.
+
+### the synthetic trades on the same machines, 4 threads
+
+| query | tickdb, arm | duckdb, arm | tickdb, x86 | duckdb, x86 |
+|---|---|---|---|---|
+| ohlcv 1-min bars | 10.6 | 26.8 | 11.1 | 38.8 |
+| top 10 by volume | 6.6 | 6.7 | 6.7 | 8.5 |
+| vwap full range | 3.9 | 4.9 | 4.5 | 6.3 |
+
+### version 2 against version 1
+
+measured on the laptop from the next section while it was busy with other work, so only the ratio means something. the two versions took turns, 9 times each, at 10 threads. version 2 took 0.59 of the time on ohlcv, 0.41 on vwap and 0.47 on top 10 on the real trades, and 0.79, 0.38 and 0.45 on the synthetic ones.
+
+### ingest
+
+tickdb took in the real csv in 182-195 ms on arm and 194-362 ms on x86, about 10m rows/sec, with the wal not fsynced. duckdb loaded the same file into memory in about 180 ms on arm and 240 on x86. these do different work, see below.
+
+### what is not verified
+
+data larger than memory, many queries at once, the as-of join against anything, symbols other than BTCUSDT, and version 2 on an idle laptop.
+
+### reproducing
+
+run the `Benchmark` workflow from the actions tab of a fork, or locally:
+
+```
+pip install duckdb polars pyarrow pytz
+./bench/download.sh --date 2026-12-15
+./bench/run_benchmarks.sh bench/data/BTCUSDT-aggTrades-2026-12-15.csv BTCUSDT
+```
+
+`BENCH_REPS=<n>` sets the number of warm repetitions (default 10, 0 skips them). `TICKDB_QUERY_THREADS=<n>` caps tickdb's query threads and `DUCKDB_THREADS=<n>` sets duckdb's.
+
+## results with format version 1 (synthetic trades, 2026-12-01, commit 76818f0)
+
+everything from here on is about version 1 of the format and synthetic trades. one machine, one dataset, two runs. nothing here says how tickdb does on other hardware or on real data. the step-by-step record of how these numbers were reached, including the attempts that were dropped, is in `docs/PERF_LOG.md`. the machine and the profile that started the work are in `docs/PERF_PLAN.md`.
 
 machine: macbook air (mac17,3), apple m5, 10 cores (4 performance + 6 efficiency), 16 gb, macos 26.6.2, rustc 1.96.1, duckdb 1.5.4 (10 threads), polars 1.42.1, pyarrow 24.0.0.
 
@@ -43,7 +110,7 @@ this is not apples to apples in either direction. tickdb's path parses the csv, 
 
 ### storage
 
-6.50 bytes/trade for tickdb against 8.13 for parquet+zstd, about 20% smaller. the on-disk format did not change in this work.
+6.50 bytes/trade for tickdb against 8.13 for parquet+zstd, about 20% smaller. this did not hold on real trades, see the top of this page.
 
 ## reading these numbers honestly
 
@@ -57,22 +124,13 @@ this is not apples to apples in either direction. tickdb's path parses the csv, 
 
 **what changed since the earlier results below**: before this work, same machine and harness, warm and single-threaded: tickdb ohlcv 98.3 / 99.1 ms, vwap 59.0 / 59.4 ms, top 10 76.5 / 76.9 ms, ingest 302 / 303 ms (6.6m rows/sec). the changes are lazy per-column decode, per-run ohlcv accumulation, a cutoff check before the top-n heap, per-block work on several threads merged in block order, one-shot zstd decompression, a batch varint decoder, and a parallel flush and csv parse for ingest. each is logged in `docs/PERF_LOG.md` with its measurement, including one attempt (thin lto for the bench crate) that did nothing and was reverted.
 
-**throughput targets**: the original per-core target, from a comment in `crates/query/src/agg.rs`, was at least 100m rows/sec/core. at one thread tickdb now does about 61m rows/sec on ohlcv, about 80m on vwap and about 61m on top 10 (2,000,000 rows over the warm time). all three are still under that target. at 10 threads the same arithmetic gives about 294m, 500m and 385m rows/sec, but that is the whole machine, not per core. the comment in `agg.rs` claims the target is already met and is out of date.
+**throughput targets**: the original per-core target, from a comment in `crates/query/src/agg.rs`, was at least 100m rows/sec/core. at one thread tickdb now does about 61m rows/sec on ohlcv, about 80m on vwap and about 61m on top 10 (2,000,000 rows over the warm time). all three are still under that target. at 10 threads the same arithmetic gives about 294m, 500m and 385m rows/sec, but that is the whole machine, not per core. 
 
 **what is not verified**: real binance data (everything here is synthetic), other machines, data larger than memory, the as-of join against duckdb (it was never benchmarked against anything), and behaviour under concurrent queries. the http server holds the engine lock for the whole query, and a query now uses every core while it runs.
 
-**what is not done**: three further options need an on-disk format change: compressing each column separately, a max-size entry in each block's zone map for top n, and cheaper encodings for `trade_id`, `side`, `ts` and `size`. they are listed in `docs/PERF_PLAN.md` section 6 and none of them is implemented.
+**what is not done**: three further options need an on-disk format change: compressing each column separately, a max-size entry in each block's zone map for top n, and cheaper encodings for `trade_id`, `side`, `ts` and `size`. they are listed in `docs/PERF_PLAN.md` section 6. (version 2 did the first and most of the third.)
 
 **the project's other strengths** are the from-scratch raft consensus layer with deterministic simulation testing, and the crash-recovery argument for the storage engine. neither is a benchmark number.
-
-### reproducing
-
-```
-python3 bench/gen_synthetic.py 2000000 42 > bench.csv
-./bench/run_benchmarks.sh bench.csv BTCUSDT
-```
-
-`BENCH_REPS=<n>` sets the number of warm repetitions (default 10, 0 skips them). `TICKDB_QUERY_THREADS=<n>` caps tickdb's query threads and `DUCKDB_THREADS=<n>` sets duckdb's. the python script now needs `pyarrow` (`pip install pyarrow`) as well as duckdb and polars.
 
 ## earlier results (july 2026, machine not recorded, old method)
 
@@ -90,7 +148,7 @@ these are kept for the history. the machine was not recorded, each query ran onc
 
 **ingest**: duckdb's csv load was roughly 2.7x faster. note this compares duckdb's raw csv parsing against tickdb's full ingest path (parse, wal write, memtable, flush) — not a fully apples-to-apples comparison, since tickdb's number includes durability guarantees duckdb's csv load doesn't provide.
 
-**storage**: tickdb is genuinely 20% smaller than zstd-compressed parquet. this is the one number that held steady from the original benchmark, and it still holds.
+**storage**: tickdb is genuinely 20% smaller than zstd-compressed parquet. this is the one number that held steady from the original benchmark. (not on real trades, as it turned out.)
 
 **ohlcv**: duckdb won by roughly 1.5–1.6x. an earlier internal run reported tickdb as ~3x faster here; that result could not be reproduced on two separate reruns of the same 2m-row synthetic dataset and is considered stale or incorrect. the sparse `btreemap`-based bucket accumulation in `crates/query/src/agg.rs` trades a per-row tree insert for bounded memory on unbounded ranges — a deliberate correctness fix after an earlier dense-array version caused a catastrophic allocation on `range(i64::min, i64::max)` queries. that fix likely explained why the earlier number couldn't be reproduced. the 1.5–1.6x was against the slower duckdb sql, which made duckdb look slower than it needs to be; against the tuned sql the gap was larger, as `docs/PERF_LOG.md` entry 0 shows.
 

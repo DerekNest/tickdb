@@ -1,4 +1,5 @@
 pub mod compress;
+pub mod delta;
 pub mod dict;
 pub mod dod;
 pub mod dz;
@@ -27,15 +28,19 @@ mod error {
         )]
         AllocationGuard { declared: usize, remaining: usize },
         #[error(
-            "corrupt block: crc32c mismatch (stored {stored:#010x}, computed {computed:#010x})"
+            "corrupt block: crc32 mismatch (stored {stored:#010x}, computed {computed:#010x})"
         )]
         Crc32Mismatch { stored: u32, computed: u32 },
+        #[error("segment format version {0} is not supported")]
+        UnsupportedVersion(u16),
         #[error("unknown compression flag: {0:#04x}")]
         UnknownCompression(u8),
         #[error("lz4 decompression failed: {0}")]
         Lz4(String),
         #[error("zstd decompression failed: {0}")]
         Zstd(String),
+        #[error("symbol name is {0} bytes long, the limit is 65535")]
+        SymbolNameTooLong(usize),
         #[error("price exponent rescale would overflow i64")]
         PriceOverflow,
     }

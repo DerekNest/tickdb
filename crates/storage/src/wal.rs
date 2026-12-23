@@ -4,7 +4,7 @@
 ///
 /// ```text
 /// [ len:    u32 LE ]   byte length of payload
-/// [ crc32c: u32 LE ]   crc32c of payload only (not of len itself)
+/// [ crc32: u32 LE ]   crc32 of payload only (not of len itself)
 /// [ payload: bytes ]   hand-rolled serialization of Vec<Trade>
 /// ```
 ///
@@ -166,7 +166,7 @@ impl Wal {
         let mut offset: u64 = 0;
 
         loop {
-            // Read the 8-byte header (len + crc32c).
+            // Read the 8-byte header (len + crc32).
             let mut header = [0u8; 8];
             match file.read_exact(&mut header) {
                 Ok(()) => {}

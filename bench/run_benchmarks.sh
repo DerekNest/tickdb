@@ -46,7 +46,7 @@ RUSTC_VER=$(command -v rustc >/dev/null 2>&1 && rustc --version 2>/dev/null || e
 log "machine: chip=${CHIP:-unknown}, logical_cores=${CORES:-unknown}, ram=${RAM_GB}GB, os=${OS_VER:-unknown}, ${RUSTC_VER}"
 log ""
 
-log "dataset: $CSV_PATH ($(wc -l < "$CSV_PATH") lines including header)"
+log "dataset: $CSV_PATH ($(wc -l < "$CSV_PATH") lines)"
 log ""
 
 log "── tickdb: ingest via the real CLI ──"

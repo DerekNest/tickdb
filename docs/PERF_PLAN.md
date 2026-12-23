@@ -279,6 +279,10 @@ under 5% on their target.
 
 ## 6. What this plan cannot fix: format decisions for Derek
 
+(Update, December 22, 2026: format version 2 does item 1 and most of item 3,
+with deltas rather than bit-packing. Item 2 is not done. Results are at the
+top of `docs/BENCHMARKS.md`.)
+
 After items 1–6, what remains of a VWAP query is mostly decompressing and
 skipping columns it doesn't use. These need a format version bump, so they are
 not done here:

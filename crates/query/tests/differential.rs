@@ -1006,7 +1006,7 @@ fn corrupt_segment_block(f: &ManyFixture, segment: usize) -> u32 {
     let at = meta.file_offset as usize + meta.byte_len as usize / 2;
     bytes[at] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
-    meta.crc32c
+    meta.crc32
 }
 
 /// The stored CRC of the block a query failed on, for every kernel and

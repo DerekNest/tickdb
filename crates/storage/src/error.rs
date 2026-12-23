@@ -8,7 +8,7 @@ pub enum Error {
     #[error("format error: {0}")]
     Format(#[from] format::Error),
 
-    #[error("WAL record corrupt: crc32c mismatch (stored {stored:#010x}, computed {computed:#010x}) at offset {offset}")]
+    #[error("WAL record corrupt: crc32 mismatch (stored {stored:#010x}, computed {computed:#010x}) at offset {offset}")]
     WalCrc {
         stored: u32,
         computed: u32,

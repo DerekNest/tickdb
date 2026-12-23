@@ -19,6 +19,11 @@ to_timestamp bucketing) and a tuned one (arg_min/arg_max over integer
 buckets, `*_tuned`). The tuned result is asserted equal to the published
 one (relative tolerance 1e-9) before any warm timing.
 
+The Parquet file the queries read has the columns the way DuckDB reads them
+from the CSV (doubles). For storage there is also `parquet_tuned_*`: the same
+data as scaled integers in Parquet V2, whose delta encodings suit it. That is
+the smallest Parquet I found at the same zstd level tickdb uses.
+
 DuckDB results are materialized as Arrow tables (`to_arrow_table()`), not
 Python objects. `.fetchall()` converts every cell into a Python object inside
 the timed region (33k bars x 7 columns for OHLCV), which the Rust side being
@@ -47,6 +52,10 @@ try:
 except ImportError:
     sys.exit("pyarrow is required (DuckDB results are materialized as Arrow "
              "tables): pip install pyarrow")
+try:
+    import pytz  # noqa: F401 (DuckDB needs it to return timestamps with a time zone)
+except ImportError:
+    sys.exit("pytz is required: pip install pytz")
 
 
 def human_bytes(n):
@@ -111,6 +120,39 @@ def bars_equal(a, b):
     return True, ""
 
 
+def csv_shape(csv_path):
+    """Whether a Binance aggTrades file has a header, and how many ns its time
+    unit is. Spot files have microseconds since 2025-01-01, before that ms."""
+    with open(csv_path) as f:
+        first, second = f.readline(), f.readline()
+    has_header = not first[0].isdigit()
+    ts = (second if has_header else first).split(",")[5]
+    return has_header, 1000 if len(ts) >= 16 else 1_000_000
+
+
+def tuned_parquet_size(con, path, ns_per_unit):
+    """Bytes of the smallest Parquet file I found for the same columns at zstd
+    level 3: integers without unused decimals, sorted, with V2 encodings."""
+    def as_int(column):
+        """The column times the smallest power of ten that makes it whole."""
+        for digits in range(9):
+            scaled = f"round({column} * 1e{digits})"
+            if con.execute(f"SELECT bool_and(abs({column} * 1e{digits} - {scaled}) < 1e-4) FROM trades").fetchone()[0]:
+                return f"{scaled}::BIGINT AS {column}"
+        raise ValueError(f"{column} has more than 8 decimals")
+
+    try:
+        con.execute(f"""
+            COPY (SELECT trade_id, {as_int("price")}, {as_int("size")},
+                         ts_ns // {ns_per_unit} AS ts, is_buyer_maker
+                  FROM trades ORDER BY ts_ns, trade_id)
+            TO '{path}' (FORMAT PARQUET, COMPRESSION ZSTD, PARQUET_VERSION V2)""")
+        return os.path.getsize(path)
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: compare_duckdb_parquet.py <csv_path>", file=sys.stderr)
@@ -118,10 +160,8 @@ def main():
 
     csv_path = sys.argv[1]
     reps = int(os.environ.get("BENCH_REPS", "10"))
-    n_rows = sum(1 for _ in open(csv_path)) - 1  # minus header
     print(f"# DuckDB / Parquet / Polars comparison")
     print(f"csv: {csv_path}")
-    print(f"rows: {n_rows}")
     print(f"duckdb_version: {duckdb.__version__}")
     print(f"polars_version: {pl.__version__}")
     print(f"pyarrow_version: {pa.__version__}")
@@ -130,18 +170,22 @@ def main():
     # ── DuckDB: load CSV, write Parquet, measure both ──────────────────────
     con = duckdb.connect(":memory:")
 
+    has_header, ns_per_unit = csv_shape(csv_path)
     t0 = time.perf_counter()
     con.execute(f"""
         CREATE TABLE trades AS
         SELECT
-            agg_trade_id AS trade_id,
+            trade_id,
             price,
-            qty AS size,
-            transact_time * 1000000 AS ts_ns,  -- ms -> ns, matching tickdb's units
+            size,
+            ts * {ns_per_unit} AS ts_ns,
             is_buyer_maker
-        FROM read_csv_auto('{csv_path}')
+        FROM read_csv_auto('{csv_path}', header = {has_header}, names = [
+            'trade_id', 'price', 'size', 'first_id', 'last_id', 'ts', 'is_buyer_maker'])
     """)
     load_elapsed = time.perf_counter() - t0
+    n_rows = con.execute("SELECT count(*) FROM trades").fetchone()[0]
+    print(f"rows: {n_rows}")
     print(f"duckdb_csv_load: {load_elapsed:.2f}s ({n_rows / load_elapsed:.0f} rows/sec)")
 
     parquet_path = csv_path.replace(".csv", ".parquet")
@@ -155,6 +199,9 @@ def main():
     print(f"duckdb_csv_load_plus_parquet_write: {both:.2f}s ({n_rows / both:.0f} rows/sec)")
     print(f"parquet_on_disk_bytes: {parquet_size} ({human_bytes(parquet_size)})")
     print(f"parquet_bytes_per_trade: {bytes_per_trade:.2f}")
+    tuned = tuned_parquet_size(con, csv_path + ".tuned.parquet", ns_per_unit)
+    print(f"parquet_tuned_on_disk_bytes: {tuned} ({human_bytes(tuned)})")
+    print(f"parquet_tuned_bytes_per_trade: {tuned / n_rows:.2f}")
     print()
 
     try:
