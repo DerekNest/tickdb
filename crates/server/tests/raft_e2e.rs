@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::Instant;
 
 use format::types::{Decimal64, Side, Trade};
 use raft::Role;
@@ -102,30 +103,66 @@ async fn spawn_cluster(n: usize) -> Vec<TestNode> {
         });
     }
 
-    // Give the listeners a moment to bind before anyone tries to connect —
-    // real TCP, real OS scheduling, so this isn't instantaneous.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     nodes
 }
 
+/// How long a test waits for something that normally takes under a second.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 /// Polls every node's `RaftHandle` until exactly one reports `Role::Leader`,
-/// or panics after `timeout`.
-async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> usize {
-    let deadline = tokio::time::Instant::now() + timeout;
+/// or panics when `PATIENCE` runs out.
+///
+/// The leader can lose its place at any time after that. On a busy machine a
+/// heartbeat comes late now and then, so no test may count on a leader staying.
+async fn wait_for_leader(nodes: &[TestNode]) -> usize {
+    let deadline = Instant::now() + PATIENCE;
     loop {
-        let leaders: Vec<usize> = nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.handle.role() == Role::Leader)
-            .map(|(i, _)| i)
-            .collect();
+        let is_leader = |&i: &usize| nodes[i].handle.role() == Role::Leader;
+        let leaders: Vec<usize> = (0..nodes.len()).filter(is_leader).collect();
         if leaders.len() == 1 {
             return leaders[0];
         }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("no single leader emerged within {timeout:?} (saw: {leaders:?})");
-        }
+        assert!(Instant::now() < deadline, "leaders: {leaders:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Sends a write to the leader, and to the next one if that one lost its
+/// place in the meantime, as a client is told to. Returns the log index.
+async fn propose(nodes: &[TestNode], write: &ReplicatedWrite) -> u64 {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let leader = wait_for_leader(nodes).await;
+        match nodes[leader].handle.propose(write.clone()).await {
+            Ok(index) => return index,
+            Err(_) => assert!(Instant::now() < deadline, "no leader took the write"),
+        }
+    }
+}
+
+/// Waits until every node has `want` trades of BTCUSDT.
+async fn wait_for_trades(nodes: &[TestNode], want: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    for (i, node) in nodes.iter().enumerate() {
+        loop {
+            let engine = node.engine.lock().await;
+            let count: usize = match engine.intern_symbol_ro("BTCUSDT") {
+                Some(id) => engine
+                    .scan(id, i64::MIN, i64::MAX)
+                    .map(|b| b.unwrap().ts.len())
+                    .sum(),
+                None => 0,
+            };
+            drop(engine);
+            if count == want {
+                break;
+            }
+            assert!(
+                count < want && Instant::now() < deadline,
+                "node {i} has {count} trades, not {want}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -150,118 +187,53 @@ fn sample_trades(n: usize) -> Vec<Trade> {
 #[tokio::test]
 async fn three_real_nodes_elect_a_leader_over_tcp() {
     let nodes = spawn_cluster(3).await;
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
-
-    // Exactly one leader; the other two must be followers.
-    let leader_count = nodes
-        .iter()
-        .filter(|n| n.handle.role() == Role::Leader)
-        .count();
-    assert_eq!(leader_count, 1);
-    let _ = leader_idx;
+    wait_for_leader(&nodes).await;
 }
 
 #[tokio::test]
 async fn proposed_write_replicates_and_lands_in_every_engine() {
     let nodes = spawn_cluster(3).await;
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
-
     let write = ReplicatedWrite {
         symbol: "BTCUSDT".to_string(),
         trades: sample_trades(10),
     };
-
-    let commit_index = nodes[leader_idx]
-        .handle
-        .propose(write)
-        .await
-        .expect("leader should accept the proposal");
-    assert!(commit_index >= 1);
-
-    // Give replication + apply a moment to reach every node.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    for (i, node) in nodes.iter().enumerate() {
-        let engine = node.engine.lock().await;
-        let symbol_id = engine
-            .intern_symbol_ro("BTCUSDT")
-            .unwrap_or_else(|| panic!("node {i} never applied the replicated write"));
-        let count: usize = engine
-            .scan(symbol_id, i64::MIN, i64::MAX)
-            .map(|b| b.unwrap().ts.len())
-            .sum();
-        assert_eq!(
-            count, 10,
-            "node {i} should have all 10 trades after replication"
-        );
-    }
+    assert!(propose(&nodes, &write).await >= 1);
+    wait_for_trades(&nodes, 10).await;
 }
 
 #[tokio::test]
 async fn write_to_a_follower_gets_rejected_with_leader_hint() {
     let nodes = spawn_cluster(3).await;
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
-    let follower_idx = (0..3).find(|&i| i != leader_idx).unwrap();
-
     let write = ReplicatedWrite {
         symbol: "ETHUSDT".to_string(),
         trades: sample_trades(1),
     };
-    let result = nodes[follower_idx].handle.propose(write).await;
-
-    match result {
-        Err(Some(hint)) => assert_eq!(
-            hint, leader_idx as u32,
-            "follower should hint at the real leader"
-        ),
-        Err(None) => panic!("expected a leader hint, got none"),
-        Ok(_) => panic!("a follower must not accept a proposal directly"),
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let leader = wait_for_leader(&nodes).await;
+        let result = nodes[(leader + 1) % 3].handle.propose(write.clone()).await;
+        if result == Err(Some(leader as u32)) {
+            break;
+        }
+        // Fine only if the leader changed just then, so try again.
+        assert!(
+            Instant::now() < deadline,
+            "leader is {leader}, got {result:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn multiple_writes_all_land_correctly() {
     let nodes = spawn_cluster(3).await;
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
-
-    for batch in 0..5 {
+    for batch in sample_trades(20).chunks(4) {
         let write = ReplicatedWrite {
             symbol: "BTCUSDT".to_string(),
-            trades: (0..4)
-                .map(|i| Trade {
-                    symbol: 0,
-                    ts: 1_700_000_000_000_000_000 + (batch * 4 + i) as i64 * 1_000_000,
-                    price: Decimal64 {
-                        mantissa: 5_000_000,
-                        exponent: -2,
-                    },
-                    size: 50,
-                    side: Side::Sell,
-                    trade_id: (batch * 4 + i) as u64,
-                })
-                .collect(),
+            trades: batch.to_vec(),
         };
-        nodes[leader_idx]
-            .handle
-            .propose(write)
-            .await
-            .expect("proposal should succeed");
+        propose(&nodes, &write).await;
     }
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    for (i, node) in nodes.iter().enumerate() {
-        let engine = node.engine.lock().await;
-        let symbol_id = engine.intern_symbol_ro("BTCUSDT").unwrap();
-        let count: usize = engine
-            .scan(symbol_id, i64::MIN, i64::MAX)
-            .map(|b| b.unwrap().ts.len())
-            .sum();
-        assert_eq!(
-            count, 20,
-            "node {i} should have all 20 trades (5 batches x 4)"
-        );
-    }
+    wait_for_trades(&nodes, 20).await;
 }
 
 #[tokio::test]
@@ -328,77 +300,64 @@ async fn http_ingest_routes_through_raft_consensus() {
     use server::build_router;
     use server::state::AppState;
 
-    let nodes = spawn_cluster(3).await;
-    let leader_idx = wait_for_leader(&nodes, Duration::from_secs(5)).await;
-    let follower_idx = (0..3).find(|&i| i != leader_idx).unwrap();
-
     // Wrap each node's already-running RaftHandle + engine in a real
     // AppState + router, exactly as `main.rs` does in multi-node mode.
-    let leader_state = Arc::new(AppState::with_raft(
-        nodes[leader_idx].engine.clone(),
-        nodes[leader_idx].handle.clone(),
-    ));
-    let leader_app = build_router(leader_state);
+    let nodes = spawn_cluster(3).await;
+    let post = |node: usize| {
+        let node = &nodes[node];
+        let state = AppState::with_raft(node.engine.clone(), node.handle.clone());
+        let body = json!({
+            "symbol": "BTCUSDT",
+            "trades": [{
+                "ts": 1_700_000_000_000_000_000i64,
+                "price_mantissa": 5_000_000,
+                "price_exponent": -2,
+                "size": 10,
+                "side": 0,
+                "trade_id": 1,
+            }]
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/ingest")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move {
+            let response = build_router(Arc::new(state))
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (status, body)
+        }
+    };
 
-    let follower_state = Arc::new(AppState::with_raft(
-        nodes[follower_idx].engine.clone(),
-        nodes[follower_idx].handle.clone(),
-    ));
-    let follower_app = build_router(follower_state);
-
-    let body = json!({
-        "symbol": "BTCUSDT",
-        "trades": [{
-            "ts": 1_700_000_000_000_000_000i64,
-            "price_mantissa": 5_000_000,
-            "price_exponent": -2,
-            "size": 10,
-            "side": 0,
-            "trade_id": 1,
-        }]
-    });
-
-    // POST to the follower first: must be rejected with 409 + a leader hint.
-    let req = Request::builder()
-        .method("POST")
-        .uri("/ingest")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&body).unwrap()))
-        .unwrap();
-    let resp = follower_app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
-    let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
-    assert_eq!(parsed["leader_hint"], leader_idx as u32);
-
-    // POST to the leader: must succeed and report a committed_index.
-    let req = Request::builder()
-        .method("POST")
-        .uri("/ingest")
-        .header("content-type", "application/json")
-        .body(Body::from(serde_json::to_vec(&body).unwrap()))
-        .unwrap();
-    let resp = leader_app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
-    let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
-    assert_eq!(parsed["ingested"], 1);
-    assert!(parsed["committed_index"].is_number());
-
-    // Give replication a moment, then confirm every node's engine has it —
-    // proving the write really went through consensus, not a local shortcut.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    for (i, node) in nodes.iter().enumerate() {
-        let engine = node.engine.lock().await;
-        let symbol_id = engine
-            .intern_symbol_ro("BTCUSDT")
-            .unwrap_or_else(|| panic!("node {i} never received the HTTP-proposed write"));
-        let count: usize = engine
-            .scan(symbol_id, i64::MIN, i64::MAX)
-            .map(|b| b.unwrap().ts.len())
-            .sum();
-        assert_eq!(count, 1, "node {i} should have exactly the one trade");
+    // A follower answers 409 and names the leader. The leader answers 200 and
+    // gives the log index. If the leader changed in between, try again.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let leader = wait_for_leader(&nodes).await;
+        let from_follower = post((leader + 1) % 3).await;
+        let from_leader = post(leader).await;
+        if from_follower.0 == StatusCode::CONFLICT
+            && from_follower.1["leader_hint"] == leader as u32
+            && from_leader.0 == StatusCode::OK
+        {
+            assert_eq!(from_leader.1["ingested"], 1);
+            assert!(from_leader.1["committed_index"].is_number());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "leader is {leader}, got {from_follower:?} and {from_leader:?}"
+        );
     }
+
+    // The write went through consensus and not only into the leader's engine.
+    wait_for_trades(&nodes, 1).await;
 }
 
 // ── What a client is told when leadership changes under its write ────────────

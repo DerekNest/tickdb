@@ -5,7 +5,7 @@
 /// `Effect`s come back:
 ///
 ///   - `Send`      → `PeerConnections` (real TCP, chunked for snapshots)
-///   - `Persist`    → an on-disk `hardstate.json` (atomic write)
+///   - `Persist`    → `RaftStore` (an append-only log and `hardstate.json`)
 ///   - `ApplyCommitted` → deserialize each entry's payload as a
 ///     `ReplicatedWrite` and call `Engine::ingest`
 ///   - `ApplySnapshot`  → unpack the bundled manifest + segment files
@@ -18,7 +18,7 @@
 /// everything else (the HTTP layer) talks to it through `RaftHandle`.
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use format::types::Trade;
-use raft::{Effect, Entry, Event, HardState, LogIndex, Message, NodeId, RaftNode, Role, Term};
+use raft::{Effect, Entry, Event, LogIndex, Message, NodeId, RaftNode, Role, Term};
 use storage::{Engine, FsyncPolicy};
 
+use crate::raft_store::{read_if_exists, write_atomic, RaftStore};
 use crate::raft_transport::{self, PeerConnections};
 use crate::snapshot_bundle;
 
@@ -168,7 +169,7 @@ pub struct ClusterConfig {
     pub bind_addr: SocketAddr,
     /// peer id -> peer's raft-transport address (does NOT include this node).
     pub peer_addrs: HashMap<NodeId, String>,
-    /// Directory for `hardstate.json` and snapshot bundles — separate from
+    /// Directory for `hardstate.json`, `raft.log` and snapshot bundles — separate from
     /// the storage engine's own `data_dir`, though in practice a server
     /// deployment points both at the same root.
     pub raft_dir: PathBuf,
@@ -184,11 +185,9 @@ pub async fn spawn(
     config: ClusterConfig,
     engine: Arc<AsyncMutex<Engine>>,
 ) -> std::io::Result<RaftHandle> {
-    let hardstate_path = config.raft_dir.join("hardstate.json");
     let snapshot_path = config.raft_dir.join("snapshot.bin");
-    tokio::fs::create_dir_all(&config.raft_dir).await?;
-
-    let (hs, snapshot_data) = load_persisted_state(&hardstate_path, &snapshot_path).await?;
+    let (store, hs) = RaftStore::open(&config.raft_dir).await?;
+    let snapshot_data = read_if_exists(&snapshot_path).await?.unwrap_or_default();
 
     let peers: Vec<NodeId> = config.peer_addrs.keys().copied().collect();
     let seed = (config.node_id as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ 0xC0FFEE; // deterministic per-node, distinct across nodes
@@ -219,7 +218,7 @@ pub async fn spawn(
         peer_connections,
         inbound_rx,
         propose_rx,
-        hardstate_path,
+        store,
         snapshot_path,
         engine,
         status,
@@ -230,46 +229,12 @@ pub async fn spawn(
     Ok(handle)
 }
 
-/// Reads what an earlier run persisted. A file that isn't there means a new
-/// node. Any other problem is an error: a node that started over with an
-/// empty log and no vote could vote twice in a term, or help elect a leader
-/// that is missing committed entries.
-async fn load_persisted_state(
-    hardstate_path: &Path,
-    snapshot_path: &Path,
-) -> std::io::Result<(HardState, Vec<u8>)> {
-    async fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-        match tokio::fs::read(path).await {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-    let hs = match read(hardstate_path).await? {
-        Some(bytes) => serde_json::from_slice(&bytes)?,
-        None => HardState::default(),
-    };
-    Ok((hs, read(snapshot_path).await?.unwrap_or_default()))
-}
-
-/// Atomically writes `bytes` to `path` (write-temp, fsync, rename — the
-/// same durability pattern used throughout `crates/storage`).
-async fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, bytes).await?;
-    {
-        let f = tokio::fs::File::open(&tmp).await?;
-        f.sync_all().await?;
-    }
-    tokio::fs::rename(&tmp, path).await
-}
-
 struct Driver {
     node: RaftNode,
     peer_connections: PeerConnections,
     inbound_rx: mpsc::Receiver<(NodeId, Message)>,
     propose_rx: mpsc::Receiver<(Vec<u8>, oneshot::Sender<ProposeOutcome>)>,
-    hardstate_path: PathBuf,
+    store: RaftStore,
     snapshot_path: PathBuf,
     engine: Arc<AsyncMutex<Engine>>,
     status: Arc<StatusCell>,
@@ -345,7 +310,7 @@ impl Driver {
                     self.peer_connections.send_maybe_chunked(to, msg).await;
                 }
                 Effect::Persist(hs) => {
-                    write_atomic(&self.hardstate_path, &serde_json::to_vec(&hs)?).await?;
+                    self.store.save(hs).await?;
                 }
                 Effect::ApplyCommitted(entries) => {
                     self.apply_committed(entries).await;

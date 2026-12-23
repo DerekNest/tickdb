@@ -834,11 +834,15 @@ impl RaftNode {
         self.commit_index = self.commit_index.max(last_included_index);
         self.last_applied = last_included_index;
 
-        effects.push(Effect::Persist(self.hard_state()));
+        // Install first, then save the log without the entries the snapshot
+        // replaces. A crash between the two leaves both, and applying those
+        // entries again changes nothing. The other way round it would leave
+        // neither.
         effects.push(Effect::ApplySnapshot {
             last_included_index,
             data,
         });
+        effects.push(Effect::Persist(self.hard_state()));
         effects.push(Effect::Send(
             leader_id,
             Message::InstallSnapshotResponse {
@@ -1773,6 +1777,12 @@ mod tests {
             _ => None,
         });
         assert_eq!(applied, Some((10, b"the-snapshot".to_vec())));
+        // The log may only be shortened on disk once the snapshot is installed.
+        let at = |f: fn(&Effect) -> bool| effects.iter().position(f).unwrap();
+        assert!(
+            at(|e| matches!(e, Effect::ApplySnapshot { .. }))
+                < at(|e| matches!(e, Effect::Persist(hs) if hs.snapshot_index == 10))
+        );
 
         assert!(effects.iter().any(|e| matches!(
             e,

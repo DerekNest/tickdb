@@ -54,8 +54,8 @@ pub struct Entry {
 /// term after a crash-restart, breaking election safety.
 ///
 /// For simplicity, `Persist` carries the *entire* hard state (full log
-/// included) on every change.  A real runtime should diff against the
-/// last-persisted log length and append-only the new entries to its WAL;
+/// included) on every change.  The server's runtime compares it with what it
+/// saved last and appends only the new entries (`server::raft_store`);
 /// the simulation harness (milestone 8) can simply overwrite its in-memory
 /// "disk" with the snapshot, since both represent the same durable state.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
