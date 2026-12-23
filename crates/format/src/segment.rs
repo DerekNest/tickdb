@@ -13,7 +13,7 @@
 /// ...
 /// [Footer       : variable ]
 /// [footer_len   :  4 bytes ] ─┐ trailing 12 bytes
-/// [footer_crc32c:  4 bytes ]  │ used to locate the footer
+/// [footer_crc32:  4 bytes ]  │ used to locate the footer
 /// [magic "TKDB" :  4 bytes ] ─┘
 /// ```
 ///
@@ -86,7 +86,7 @@ pub struct BlockMeta {
     pub exponent: i8,
     pub file_offset: u64,
     pub byte_len: u32,
-    pub crc32c: u32,
+    pub crc32: u32,
     pub encoding_flags: u16,
 }
 
@@ -103,7 +103,7 @@ impl BlockMeta {
         out.push(self.exponent as u8);
         out.extend_from_slice(&self.file_offset.to_le_bytes());
         out.extend_from_slice(&self.byte_len.to_le_bytes());
-        out.extend_from_slice(&self.crc32c.to_le_bytes());
+        out.extend_from_slice(&self.crc32.to_le_bytes());
         out.extend_from_slice(&self.encoding_flags.to_le_bytes());
     }
 
@@ -145,7 +145,7 @@ impl BlockMeta {
             },
             file_offset: read_le!(u64),
             byte_len: read_le!(u32),
-            crc32c: read_le!(u32),
+            crc32: read_le!(u32),
             encoding_flags: read_le!(u16),
         })
     }
@@ -269,7 +269,9 @@ impl SegmentWriter {
         for (id, name) in symbol_dict {
             footer.extend_from_slice(&id.to_le_bytes());
             let name_bytes = name.as_bytes();
-            footer.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            let len = u16::try_from(name_bytes.len())
+                .map_err(|_| Error::SymbolNameTooLong(name_bytes.len()))?;
+            footer.extend_from_slice(&len.to_le_bytes());
             footer.extend_from_slice(name_bytes);
         }
 
@@ -282,7 +284,7 @@ impl SegmentWriter {
         // ── Append footer + trailer ──────────────────────────────────────────
         //
         // Trailer layout (12 bytes, at the very end of the file):
-        //   footer_len u32 | footer_crc32c u32 | magic "TKDB"
+        //   footer_len u32 | footer_crc32 u32 | magic "TKDB"
         //
         // A reader locates the footer by reading the trailing 12 bytes, then
         // seeking back footer_len bytes from the start of the trailer.
@@ -373,7 +375,7 @@ fn encode_block(
         compressed_body[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
     }
 
-    // ── CRC32c of the compressed block body ──────────────────────────────
+    // ── CRC-32 of the compressed block body ──────────────────────────────
     let mut h = Crc32Hasher::new();
     h.update(&compressed_body);
     let crc = h.finalize();
@@ -399,7 +401,7 @@ fn encode_block(
         exponent,
         file_offset: 0, // set by `SegmentWriter::append_block`
         byte_len,
-        crc32c: crc,
+        crc32: crc,
         encoding_flags: actual_compression as u16,
     };
 
@@ -537,25 +539,23 @@ impl SegmentReader {
     /// it. (In version 1 the columns are compressed as one, so there all of
     /// them are decompressed here.)
     pub fn read_block(&self, meta: &BlockMeta) -> Result<RawBlock, Error> {
-        let start = meta.file_offset as usize;
-        let end = start + meta.byte_len as usize;
-
-        if end > self.data.len() {
+        let end = meta.file_offset.saturating_add(u64::from(meta.byte_len));
+        if end > self.data.len() as u64 {
             return Err(Error::Truncated {
-                expected: end - self.data.len(),
+                expected: (end - self.data.len() as u64) as usize,
             });
         }
 
-        let compressed = &self.data[start..end];
+        let compressed = &self.data[meta.file_offset as usize..end as usize];
 
         // ── Verify block CRC before decode ───────────────────────────────────
         // Checksum failure = corrupt block; never silently return wrong data.
         let mut h = Crc32Hasher::new();
         h.update(compressed);
         let computed = h.finalize();
-        if computed != meta.crc32c {
+        if computed != meta.crc32 {
             return Err(Error::Crc32Mismatch {
-                stored: meta.crc32c,
+                stored: meta.crc32,
                 computed,
             });
         }
@@ -1046,6 +1046,36 @@ mod tests {
         ));
     }
 
+    /// A checksum doesn't help against a file that was made this way on
+    /// purpose, so the offsets inside have to be checked as well.
+    #[test]
+    fn a_block_offset_past_the_end_of_the_file_is_an_error() {
+        for offset in [1 << 40, u64::MAX - 1, u64::MAX] {
+            let mut w = SegmentWriter::new(0, COMPRESS_NONE);
+            w.add_trades(1, &[make_trade(1, 1, 1, 1, 1)]).unwrap();
+            w.block_index[0].file_offset = offset;
+            let reader = SegmentReader::open(w.finish(&make_dict(&[(1, "A")])).unwrap()).unwrap();
+            assert!(matches!(
+                reader.read_block(&reader.block_index[0]),
+                Err(Error::Truncated { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_symbol_name_too_long_for_the_footer_is_an_error() {
+        let finish = |len: usize| {
+            let mut w = SegmentWriter::new(0, COMPRESS_NONE);
+            w.add_trades(1, &[make_trade(1, 1, 1, 1, 1)]).unwrap();
+            w.finish(&make_dict(&[(1, &"A".repeat(len))]))
+        };
+        assert!(SegmentReader::open(finish(65_535).unwrap()).is_ok());
+        assert!(matches!(
+            finish(65_536),
+            Err(Error::SymbolNameTooLong(65_536))
+        ));
+    }
+
     #[test]
     fn corrupt_block_crc_detected() {
         let trades: Vec<Trade> = (0..10)
@@ -1373,7 +1403,7 @@ mod tests {
             exponent: 0,
             file_offset: file.len() as u64,
             byte_len: compressed.len() as u32,
-            crc32c: h.finalize(),
+            crc32: h.finalize(),
             encoding_flags: COMPRESS_ZSTD3 as u16,
         };
         file.extend_from_slice(compressed);

@@ -1,6 +1,6 @@
 # tickdb — Byte-Level File Format Reference
 
-All multi-byte integers are **little-endian**. All checksums are **crc32c** (Castagnoli polynomial) computed via `crc32fast`. Strings are UTF-8 with no null terminator.
+All multi-byte integers are **little-endian**. All checksums are **CRC-32** (IEEE polynomial, the one zlib and gzip use), computed with `crc32fast`: the checksum of the ASCII string `123456789` is `cbf43926`. Strings are UTF-8 with no null terminator.
 
 ---
 
@@ -18,17 +18,17 @@ Offset 16         : Block 0 (variable)
                     Block N-1
 Offset F          : Footer (variable)
 Offset F+footer_len : footer_len  u32  (4 bytes)
-                      footer_crc32c u32 (4 bytes)
+                      footer_crc32 u32 (4 bytes)
                       magic "TKDB"   4 bytes
                    = trailing 12 bytes used to locate the footer
 ```
 
 A reader locates the footer by:
 1. Seeking to `EOF - 12`.
-2. Reading `footer_len` (u32 LE) and `footer_crc32c` (u32 LE).
+2. Reading `footer_len` (u32 LE) and `footer_crc32` (u32 LE).
 3. Verifying the trailing 4 bytes equal `"TKDB"`.
 4. Seeking back `footer_len` bytes from the start of the trailer.
-5. Reading `footer_len` bytes and verifying `crc32c(footer_bytes) == footer_crc32c`.
+5. Reading `footer_len` bytes and verifying `crc32(footer_bytes) == footer_crc32`.
 6. Decoding the footer.
 
 ### 1.2 File header (16 bytes)
@@ -77,7 +77,7 @@ Column encodings, before compression:
 | `0b01`                      | LZ4 (reserved)   |
 | `0b10`                      | zstd level 3     |
 
-The CRC32c in the block index entry covers the whole body, exactly as stored on disk.
+The CRC-32 in the block index entry covers the whole body, exactly as stored on disk.
 
 ### 1.4 Footer
 
@@ -99,7 +99,7 @@ The CRC32c in the block index entry covers the whole body, exactly as stored on 
     [exponent:       i8]    shared price exponent for this block
     [file_offset:    u64]   byte offset of the block body
     [byte_len:       u32]   byte length of the block body
-    [crc32c:         u32]   crc32c of the block body
+    [crc32:          u32]   crc32 of the block body
     [encoding_flags: u16]   bits [1:0] = compression method; bits [15:2] reserved
 ```
 
@@ -120,7 +120,7 @@ The WAL (`WAL` file in the data directory) is a sequence of length-prefixed, CRC
 
 ```
 [len:    u32 LE]   byte length of payload
-[crc32c: u32 LE]   crc32c of payload (not of the header itself)
+[crc32: u32 LE]   crc32 of payload (not of the header itself)
 [payload: bytes]   hand-rolled serialization of Vec<Trade> (see below)
 ```
 
@@ -167,7 +167,7 @@ JSON array of segment metadata objects. Written via write-temp + atomic rename (
 ]
 ```
 
-`generation` is incremented by compaction. When multiple segments share the same `date`, the highest-generation segment is the compacted result; lower generations are candidates for deletion once no readers hold a reference to them.
+`generation` goes up by one for every new segment of a `date`, whether a flush or a compaction wrote it. All segments listed here are live, whatever their generation, and a reader needs all of them. A compaction replaces the segments it merged with its result, and files that are not listed are ignored.
 
 ---
 
@@ -254,9 +254,9 @@ Prices that would overflow i64 at the common exponent go into separate blocks. F
 To write an independent reader:
 
 1. Seek to `EOF - 12`; read `footer_len` (u32 LE), `footer_crc` (u32 LE), verify magic `"TKDB"`. Read the version from the header.
-2. Seek to `EOF - 12 - footer_len`; read `footer_len` bytes; verify `crc32c == footer_crc`.
+2. Seek to `EOF - 12 - footer_len`; read `footer_len` bytes; verify `crc32 == footer_crc32`.
 3. Decode the footer: symbol dict, then block index (59 bytes per entry, count-prefixed).
-4. For each desired block: seek to `file_offset`, read `byte_len` bytes, verify `crc32c`.
+4. For each desired block: seek to `file_offset`, read `byte_len` bytes, verify `crc32`.
 5. Find the five length-prefixed columns. Version 1: decompress the body first.
 6. Version 2: decompress each column you need, according to `encoding_flags` bits [1:0]. Decode it (§5).
 7. Reconstruct trades: `symbol` from the block index entry, other fields from column batches.
