@@ -277,12 +277,20 @@ node's independent storage engine, and a follower correctly redirects.
 
 See `docs/BENCHMARKS.md` for the full methodology and results, and
 `docs/PERF_LOG.md` for each performance change in order, including the ones
-not kept. Summary, on one machine (MacBook Air, Apple M5, 10 cores) and one
-synthetic 2,000,000-trade dataset, two runs, warm times at 10 threads on
-both sides:
+not kept.
 
-- tickdb is ~20% more compact than Zstd-compressed Parquet (6.50 vs 8.13
-  bytes/trade).
+With format version 2, on 1,890,915 real BTCUSDT trades and GitHub's 4-core
+machines: 1-minute bars are 2.1x (arm) and 2.3x (x86) faster than DuckDB,
+top 10 by volume 1.2-1.3x faster, and VWAP about even. A trade takes 3.06
+bytes, against 3.99 in the smallest Parquet found at the same zstd level and
+6.72 in the Parquet DuckDB writes from the CSV.
+
+The rest of this section is about version 1, on one machine (MacBook Air,
+Apple M5, 10 cores) and one synthetic 2,000,000-trade dataset, two runs, warm
+times at 10 threads on both sides:
+
+- tickdb took 6.50 bytes/trade against 8.13 for Zstd-compressed Parquet. On
+  real trades version 1 took 8.03 and lost to Parquet's 6.72.
 - OHLCV 1-minute bars: tickdb 6.8 ms against DuckDB's 15.7 ms with its
   tuned SQL (about 2.3x faster). Trades are stored sorted by time, so bars
   take one pass with a few comparisons per row, while DuckDB runs a general
@@ -294,14 +302,11 @@ both sides:
   one thread each, DuckDB is about 2.4x and 2.5x faster, so tickdb closes
   much of the gap by scaling across cores. DuckDB reads fixed-width or
   dictionary Parquet pages; tickdb walks varints and decompresses all five
-  columns of a block, because they share one zstd frame. Options that avoid
-  this need an on-disk format change (`docs/PERF_PLAN.md` §6) and are not
-  done.
+  columns of a block, because in version 1 they share one zstd frame.
 - Before the performance work (single thread, same machine) tickdb took 98
   ms for OHLCV, 59 ms for VWAP and 77 ms for Top-N, and DuckDB was faster
   on all three.
-- Not verified: real Binance data, other machines, larger-than-memory
-  data, the as-of join against DuckDB, and concurrent queries.
+- Not verified, with either version: larger-than-memory data, the as-of join against DuckDB, and concurrent queries.
 
 An earlier version of this summary said tickdb was ~3x faster on OHLCV;
 that result could not be reproduced and was retracted in
@@ -310,6 +315,3 @@ query by 1.5-22x, are kept there as earlier results (machine not recorded,
 old method). A later draft figure of 2.6x on OHLCV was also corrected to
 about 1.8x (before the later speed-ups) when the harness was found to be
 timing DuckDB's Python-object conversion (`docs/PERF_LOG.md`, entry 4b).
-Real Binance data (`bench/download.sh`) is the remaining step for final
-numbers, not reachable from the sandboxed environment that built this
-project.

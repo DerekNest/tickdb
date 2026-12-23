@@ -462,3 +462,28 @@ DuckDB expert could write a faster OHLCV query than the tuned one used here.
   log replay, trades that were both in a segment and in the memtable were
   counted twice by OHLCV, VWAP and top N. `docs/DESIGN.md` claimed
   deduplication covered this. It only covered the memtable.
+
+## Format version 2 (2026-12-22)
+
+**Why.** The first measurement on real trades (BTCUSDT, December 15, 2026)
+showed 8.03 bytes per trade, more than Parquet's 6.72. All earlier storage
+numbers were for synthetic trades.
+
+**What was tried**, in bytes per trade after zstd, on that day. "Divided"
+means by the column's greatest common divisor.
+
+| column | version 1 | version 2 | |
+|---|---|---|---|
+| `ts` | 2.06 | 1.16 | deltas, divided. Delta-of-delta, divided: 1.44 |
+| price | 1.11 | 0.74 | deltas, now divided |
+| size | 1.64 | 1.09 | now divided |
+| side | 0.07 | 0.07 | the same |
+| `trade_id` | 3.06 | 0.00 | deltas instead of the ids |
+
+One frame per column costs nothing: it is 0.03 bytes smaller than one frame
+for all five.
+
+**Result.** 3.06 bytes per trade on real trades (was 8.03) and 2.74 on
+synthetic ones (was 6.50). On the laptop, under load, with the two versions
+taking turns: VWAP and top 10 take less than half the time, OHLCV 0.6-0.8 of
+it. Against DuckDB, on GitHub's machines: see `docs/BENCHMARKS.md`.
