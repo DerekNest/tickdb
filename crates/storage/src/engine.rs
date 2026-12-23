@@ -9,7 +9,7 @@
 /// if memtable.byte_size() ≥ FLUSH_THRESHOLD or wal too large:
 ///     flush() → sort + dedup per symbol → SegmentWriter → temp file
 ///                → fsync → atomic rename → Manifest::add_segment
-///                → WAL::truncate
+///                → empty the memtable → WAL::truncate
 /// ```
 ///
 /// # Read path
@@ -38,10 +38,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use format::compress::COMPRESS_ZSTD3;
-use format::segment::{BlockMeta, ColumnBatch, SegmentReader, SegmentWriter};
+use format::segment::{BlockMeta, ColumnBatch, SegmentReader, SegmentWriter, MAX_SYMBOL_NAME_LEN};
 use format::types::{SymbolId, Trade};
 
 use crate::error::Error;
+use crate::files::{crash_point, sync_dir, write_atomic};
 use crate::manifest::{Manifest, SegmentMeta};
 use crate::memtable::Memtable;
 use crate::mmap::MmapSegment;
@@ -305,15 +306,12 @@ impl Engine {
         }
 
         // Replay WAL into fresh memtable.
-        let wal_path = data_dir.join(WAL_FILENAME);
-        let wal_batches = Wal::recover(&wal_path)?;
+        let (wal, wal_batches) = Wal::open(data_dir.join(WAL_FILENAME), fsync_policy)?;
+        sync_dir(&data_dir)?; // in case the WAL is new
         let mut memtable = Memtable::new();
         for batch in wal_batches {
             memtable.insert(&batch);
         }
-
-        // Re-open WAL for appending (positioned at EOF).
-        let wal = Wal::open(&wal_path, fsync_policy)?;
 
         tracing::info!(
             data_dir = %data_dir.display(),
@@ -340,11 +338,19 @@ impl Engine {
         if let Some(&id) = self.symbol_table.get(name) {
             return Ok(id);
         }
+        if name.len() > MAX_SYMBOL_NAME_LEN {
+            return Err(Error::SymbolNameTooLong { len: name.len() });
+        }
         let id = self.next_symbol_id;
-        self.next_symbol_id += 1;
         self.symbol_table.insert(name.to_owned(), id);
+        // The id must not be used before it is saved. Otherwise the next
+        // symbol after a restart could get the same one.
+        if let Err(e) = Manifest::save_symbol_table(&self.data_dir, &self.symbol_table) {
+            self.symbol_table.remove(name);
+            return Err(e);
+        }
+        self.next_symbol_id += 1;
         self.symbol_names.insert(id, name.to_owned());
-        Manifest::save_symbol_table(&self.data_dir, &self.symbol_table)?;
         Ok(id)
     }
 
@@ -396,11 +402,14 @@ impl Engine {
     /// Explicitly flushes the memtable to a segment file, even if below threshold.
     ///
     /// Flush procedure:
-    ///   1. For each symbol in the memtable: drain_sorted → write block(s).
-    ///   2. Write segment to a temp file, fsync, atomic rename into place.
-    ///   3. Register in manifest (atomic rename inside Manifest::add_segment).
-    ///   4. Truncate WAL.
-    ///   5. Open the new segment for reads.
+    ///   1. Sort the memtable and write its rows to a segment: temp file,
+    ///      fsync, atomic rename into place.
+    ///   2. Open the segment.
+    ///   3. Register it in the manifest (another atomic rename).
+    ///   4. Empty the memtable and the WAL.
+    ///
+    /// If anything before step 4 fails, the memtable and the WAL still have
+    /// all the rows, and the next flush writes them.
     pub fn flush(&mut self) -> Result<(), Error> {
         if self.memtable.is_empty() {
             return Ok(());
@@ -410,25 +419,14 @@ impl Engine {
         // We use UTC date of the earliest trade in this flush batch.
         let date = self.memtable_date();
 
-        // Drain all symbols from the memtable.
-        let per_symbol = self.memtable.drain_all_sorted();
-        let total_rows: u64 = per_symbol.iter().map(|(_, t)| t.len() as u64).sum();
-
-        if total_rows == 0 {
-            return Ok(());
-        }
+        self.memtable.sort();
+        let total_rows: u64 = self.memtable.iter().map(|(_, t)| t.len() as u64).sum();
 
         // Compute overall min/max ts across all symbols for the manifest entry.
-        let min_ts = per_symbol
-            .iter()
-            .flat_map(|(_, t)| t.iter().map(|r| r.ts))
-            .min()
-            .unwrap_or(0);
-        let max_ts = per_symbol
-            .iter()
-            .flat_map(|(_, t)| t.iter().map(|r| r.ts))
-            .max()
-            .unwrap_or(0);
+        let ts = |t: Option<&Trade>| t.map(|t| t.ts);
+        let first = self.memtable.iter().filter_map(|(_, t)| ts(t.first()));
+        let last = self.memtable.iter().filter_map(|(_, t)| ts(t.last()));
+        let (min_ts, max_ts) = (first.min().unwrap_or(0), last.max().unwrap_or(0));
 
         let generation = self.manifest.next_generation(&date);
 
@@ -440,36 +438,29 @@ impl Engine {
 
         let mut writer = SegmentWriter::new(created_unix_s, COMPRESS_ZSTD3);
 
-        for (symbol_id, trades) in &per_symbol {
-            writer.add_trades(*symbol_id, trades)?;
+        for (symbol_id, trades) in self.memtable.iter() {
+            writer.add_trades(symbol_id, trades)?;
         }
 
         // Build symbol dict for segment footer (only symbols present in this flush).
-        let symbol_dict: BTreeMap<SymbolId, String> = per_symbol
-            .iter()
-            .filter_map(|(id, _)| self.symbol_names.get(id).map(|name| (*id, name.clone())))
+        let symbol_dict: BTreeMap<SymbolId, String> = self
+            .memtable
+            .symbol_ids()
+            .filter_map(|id| self.symbol_names.get(&id).map(|name| (id, name.clone())))
             .collect();
 
         let segment_bytes = writer.finish(&symbol_dict)?;
 
-        // ── Write to temp file, fsync, atomic rename ─────────────────────────
+        // ── Write the file and open it for reads (via mmap) ──────────────────
         let date_dir = self.data_dir.join(SEGMENTS_SUBDIR).join(&date);
-        fs::create_dir_all(&date_dir)?;
-
-        let seg_filename = format!("{generation}.tkdb");
-        let seg_rel_path = format!("{SEGMENTS_SUBDIR}/{date}/{seg_filename}");
-        let seg_abs_path = self.data_dir.join(&seg_rel_path);
-        let seg_tmp_path = seg_abs_path.with_extension("tkdb.tmp");
-
-        fs::write(&seg_tmp_path, &segment_bytes)?;
-
-        // fsync the temp file before rename — durability contract.
-        {
-            let f = fs::File::open(&seg_tmp_path)?;
-            f.sync_data()?;
+        if !date_dir.exists() {
+            fs::create_dir_all(&date_dir)?;
+            sync_dir(&self.data_dir.join(SEGMENTS_SUBDIR))?;
         }
-
-        fs::rename(&seg_tmp_path, &seg_abs_path)?;
+        let seg_rel_path = format!("{SEGMENTS_SUBDIR}/{date}/{generation}.tkdb");
+        let seg_abs_path = self.data_dir.join(&seg_rel_path);
+        write_atomic(&seg_abs_path, &segment_bytes)?;
+        let new_seg = MmapSegment::open(&seg_abs_path)?;
 
         // ── Register in manifest (atomic) ────────────────────────────────────
         let meta = SegmentMeta {
@@ -482,11 +473,10 @@ impl Engine {
         };
         self.manifest.add_segment(meta)?;
 
-        // ── Open new segment for reads (via mmap on the renamed file) ──────────
-        let new_seg = MmapSegment::open(&seg_abs_path)?;
+        // ── The segment has the rows now ─────────────────────────────────────
         self.open_segments.push(Arc::new(new_seg));
-
-        // ── Truncate WAL (memtable is now empty; WAL is redundant) ───────────
+        self.memtable.clear();
+        crash_point()?;
         self.wal.truncate()?;
 
         tracing::info!(
@@ -606,16 +596,10 @@ impl Engine {
     /// Not called by `flush`: compaction runs only when asked for, through the
     /// CLI's compact command or `POST /admin/compact`.
     pub fn maybe_compact(&mut self, date: &str) -> Result<bool, Error> {
-        let ran = crate::compaction::maybe_compact(
-            &self.data_dir,
-            date,
-            &mut self.manifest,
-            &mut self.open_segments,
-        )?;
+        let ran = crate::compaction::maybe_compact(&self.data_dir, date, &mut self.manifest)?;
 
         if ran {
-            // Reload all open segments from the manifest after compaction,
-            // since maybe_compact clears open_segments and re-adds the new one.
+            // Open the segments that are in the manifest now.
             // Any readers that held Arc<MmapSegment> before this call continue
             // reading safely via their existing Arc references.
             self.reload_open_segments()?;
@@ -629,12 +613,13 @@ impl Engine {
     /// Called after compaction to ensure the engine's in-memory segment list
     /// reflects the on-disk manifest.
     fn reload_open_segments(&mut self) -> Result<(), Error> {
-        self.open_segments.clear();
-        for seg_meta in &self.manifest.segments {
-            let seg_path = self.data_dir.join(&seg_meta.path);
-            let new_seg = MmapSegment::open(&seg_path)?;
-            self.open_segments.push(Arc::new(new_seg));
+        let mut segments = Vec::new();
+        for meta in &self.manifest.segments {
+            let segment = MmapSegment::open(self.data_dir.join(&meta.path))?;
+            segments.push(Arc::new(segment));
         }
+        // If one can't be opened, the old ones stay: they have the same rows.
+        self.open_segments = segments;
         Ok(())
     }
 }
@@ -668,6 +653,7 @@ fn ts_ns_to_date(ts_ns: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::CRASH_AT;
     use format::dz::Decimal64;
     use format::types::Side;
 
@@ -831,7 +817,7 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         let total: usize = batches.iter().map(|b| b.ts.len()).sum();
-        // Dedup by trade_id should collapse the 20 ingested to 10.
+        // Every trade is there once, not twice.
         assert_eq!(total, 10);
     }
 
@@ -901,9 +887,8 @@ mod tests {
         e.ingest(&trades).unwrap();
         e.flush().unwrap();
 
-        // Expected: sort + dedup by trade_id.
         trades.sort_unstable_by_key(|t| (t.ts, t.trade_id));
-        trades.dedup_by_key(|t| t.trade_id);
+        trades.dedup_by_key(|t| (t.ts, t.trade_id));
 
         let scanned: Vec<i64> = e
             .scan(sym, i64::MIN, i64::MAX)
@@ -912,6 +897,110 @@ mod tests {
 
         let expected: Vec<i64> = trades.iter().map(|t| t.ts).collect();
         assert_eq!(scanned, expected);
+    }
+
+    fn ids(e: &Engine, sym: SymbolId) -> Vec<u64> {
+        e.scan(sym, i64::MIN, i64::MAX)
+            .flat_map(|batch| batch.unwrap().trade_id)
+            .collect()
+    }
+
+    /// Stops a flush and the compaction after it at every step that touches
+    /// the disk, one after the other, and checks that all trades are there:
+    /// in the engine that got the error, and in one opened after a crash.
+    #[test]
+    fn a_flush_or_compaction_that_stops_anywhere_loses_nothing() {
+        let mut stops = 0;
+        for crash in [true, false] {
+            for step in 0.. {
+                let dir = TempDir::new();
+                let mut e = open_engine(&dir);
+                let sym = e.intern_symbol("S").unwrap();
+                let rows = 10 * (crate::COMPACTION_TRIGGER as u64 + 1);
+                let trades: Vec<Trade> = (0..rows + 10)
+                    .map(|i| make_trade(sym, i as i64, i))
+                    .collect();
+                let (now, later) = trades.split_at(rows as usize);
+                for (i, chunk) in now.chunks(10).enumerate() {
+                    e.ingest(chunk).unwrap();
+                    if i < crate::COMPACTION_TRIGGER {
+                        e.flush().unwrap();
+                    }
+                }
+
+                CRASH_AT.set(Some(step));
+                let result = e.flush().and_then(|()| e.maybe_compact("1970-01-01"));
+                let finished = CRASH_AT.take() != Some(0);
+                if finished {
+                    assert!(result.unwrap(), "compaction did not run");
+                } else {
+                    stops += 1;
+                }
+
+                let want: Vec<u64> = (0..rows + 10).collect();
+                if crash {
+                    e = open_engine(&dir);
+                }
+                assert_eq!(ids(&e, sym), want[..rows as usize], "step {step}");
+                e.ingest(later).unwrap();
+                e.flush().unwrap();
+                e.maybe_compact("1970-01-01").unwrap();
+                assert_eq!(ids(&e, sym), want, "step {step}, later");
+                assert_eq!(ids(&open_engine(&dir), sym), want, "step {step}, reopened");
+                if finished {
+                    break;
+                }
+            }
+        }
+        assert!(stops > 20, "only {stops} steps");
+    }
+
+    #[test]
+    fn a_symbol_that_could_not_be_saved_has_no_id() {
+        let dir = TempDir::new();
+        let mut e = open_engine(&dir);
+        CRASH_AT.set(Some(0));
+        assert!(e.intern_symbol("A").is_err());
+        CRASH_AT.set(None);
+        assert_eq!(e.intern_symbol_ro("A"), None);
+        let b = e.intern_symbol("B").unwrap();
+        let a = e.intern_symbol("A").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(open_engine(&dir).intern_symbol_ro("A"), Some(a));
+    }
+
+    #[test]
+    fn a_symbol_name_that_does_not_fit_a_segment_is_refused() {
+        let dir = TempDir::new();
+        let mut e = open_engine(&dir);
+        let longest = "A".repeat(65_535);
+        let sym = e.intern_symbol(&longest).unwrap();
+        assert!(matches!(
+            e.intern_symbol(&"A".repeat(65_536)),
+            Err(Error::SymbolNameTooLong { len: 65_536 })
+        ));
+        e.ingest(&[make_trade(sym, 1, 1)]).unwrap();
+        e.flush().unwrap();
+        assert_eq!(ids(&open_engine(&dir), sym), [1]);
+    }
+
+    /// Binance numbers trades per symbol, but other sources start again every
+    /// day. The same id at another time is another trade.
+    #[test]
+    fn a_reused_trade_id_is_kept_through_flush_and_compaction() {
+        let dir = TempDir::new();
+        let mut e = open_engine(&dir);
+        let sym = e.intern_symbol("S").unwrap();
+        let n = crate::COMPACTION_TRIGGER as i64 + 1;
+        for i in 0..n {
+            e.ingest(&[make_trade(sym, 2 * i, 7), make_trade(sym, 2 * i + 1, 7)])
+                .unwrap();
+            assert_eq!(ids(&e, sym).len() as i64, 2 * (i + 1));
+            e.flush().unwrap();
+            assert_eq!(ids(&e, sym).len() as i64, 2 * (i + 1));
+        }
+        assert!(e.maybe_compact("1970-01-01").unwrap());
+        assert_eq!(ids(&e, sym), vec![7; 2 * n as usize]);
     }
 
     /// Which rows end up merged. Letters are segments, `m` is the memtable.

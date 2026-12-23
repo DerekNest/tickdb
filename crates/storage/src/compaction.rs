@@ -9,10 +9,9 @@
 /// # K-way merge
 ///
 /// Each open segment is scanned in (symbol_id ASC, ts ASC, trade_id ASC)
-/// order.  A min-heap over (symbol_id, ts, trade_id, segment_index) drives
-/// the merge.  Duplicate trade_ids across segments (possible when the same
-/// batch was ingested twice and landed in different pre-compaction segments)
-/// are dropped — only the first occurrence is kept.
+/// order.  Trades with the same `(ts, trade_id)` in more than one segment
+/// (possible when the same batch was ingested twice and landed in different
+/// segments) are written once.
 ///
 /// # Reader liveness
 ///
@@ -23,14 +22,13 @@
 ///
 /// # Atomicity
 ///
-/// The new compacted segment is written to a temp file, fsynced, renamed into
-/// place, and then registered in the manifest — exactly the same two-phase
-/// write used by `Engine::flush`.  If we crash between rename and manifest
-/// update, the orphan file is harmless (no reader knows about it).
+/// The new segment is written to a temp file, fsynced and renamed into place.
+/// Then one save of the manifest swaps the old segments for the new one. A
+/// crash before that save leaves the new file as an orphan, a crash after it
+/// leaves the old ones. No reader knows about orphans, so they do no harm.
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
 use format::compress::COMPRESS_ZSTD3;
 use format::dz::Decimal64;
@@ -38,8 +36,8 @@ use format::segment::{ColumnBatch, SegmentReader, SegmentWriter};
 use format::types::{Side, SymbolId, Trade};
 
 use crate::error::Error;
+use crate::files::{crash_point, write_atomic};
 use crate::manifest::{Manifest, SegmentMeta};
-use crate::mmap::MmapSegment;
 
 /// Number of segments per date partition that triggers compaction.
 pub const COMPACTION_TRIGGER: usize = 8;
@@ -48,15 +46,8 @@ pub const COMPACTION_TRIGGER: usize = 8;
 ///
 /// Returns `true` if compaction ran, `false` if the trigger was not met.
 ///
-/// `open_segments` is the engine's live segment list (shared Arcs).  We
-/// read from them directly rather than re-opening files, which also means
-/// the engine's in-memory readers remain valid during the merge.
-pub fn maybe_compact(
-    data_dir: &Path,
-    date: &str,
-    manifest: &mut Manifest,
-    open_segments: &mut Vec<Arc<MmapSegment>>,
-) -> Result<bool, Error> {
+/// The caller has to open the segments in the manifest again afterwards.
+pub fn maybe_compact(data_dir: &Path, date: &str, manifest: &mut Manifest) -> Result<bool, Error> {
     let seg_metas: Vec<SegmentMeta> = manifest
         .segments_for_date(date)
         .into_iter()
@@ -69,9 +60,6 @@ pub fn maybe_compact(
 
     tracing::info!(date, count = seg_metas.len(), "compaction triggered");
 
-    // Re-open the segment files directly for the merge read.
-    // The original open_segments Arcs keep their file descriptors open (reader liveness)
-    // — the OS keeps each inode alive until the last Arc drops, even after unlink.
     let mut merge_readers: Vec<SegmentReader> = Vec::new();
     for meta in &seg_metas {
         let path = data_dir.join(&meta.path);
@@ -111,8 +99,6 @@ pub fn maybe_compact(
 
     let seg_filename = format!("{new_generation}.tkdb");
     let seg_rel = format!("segments/{date}/{seg_filename}");
-    let seg_abs = data_dir.join(&seg_rel);
-    let seg_tmp = seg_abs.with_extension("tkdb.tmp");
 
     let mut writer = SegmentWriter::new(created_unix_s, COMPRESS_ZSTD3);
     let mut total_rows: u64 = 0;
@@ -136,19 +122,10 @@ pub fn maybe_compact(
 
     let segment_bytes = writer.finish(&merged_dict)?;
 
-    // Write temp, fsync, rename.
-    fs::write(&seg_tmp, &segment_bytes)?;
-    {
-        let f = fs::File::open(&seg_tmp)?;
-        f.sync_data()?;
-    }
-    fs::rename(&seg_tmp, &seg_abs)?;
-
-    // ── Update manifest: add new, remove old ─────────────────────────────
-    let old_paths: Vec<&str> = seg_metas.iter().map(|m| m.path.as_str()).collect();
+    write_atomic(&data_dir.join(&seg_rel), &segment_bytes)?;
 
     let new_meta = SegmentMeta {
-        path: seg_rel.clone(),
+        path: seg_rel,
         date: date.to_owned(),
         min_ts: if global_min_ts == i64::MAX {
             0
@@ -164,41 +141,16 @@ pub fn maybe_compact(
         generation: new_generation,
     };
 
-    // Remove old segments from manifest first (atomically), then add new.
-    manifest.remove_segments(&old_paths)?;
-    manifest.add_segment(new_meta)?;
+    manifest.replace_segments(&seg_metas, new_meta)?;
 
-    // ── Remove old segment Arcs and files ─────────────────────────────────
-    // Drop the old Arc<MmapSegment> entries so their reference counts fall.
-    // We identify them by checking block_index contents against old meta ranges.
-    // When all Arcs referencing a file are dropped, the OS reclaims the inode.
-    let old_path_set: std::collections::HashSet<String> =
-        old_paths.iter().map(|s| s.to_string()).collect();
-
-    // Remove from the open_segments vec — we'll re-add the new compacted segment.
-    // Since we can't match Arc to path directly, rebuild the list by removing
-    // the segments whose meta was in old_paths and adding the new one.
-    // For now: clear and re-open all remaining segments + the new one.
-    // (Phase 1.5: store path in MmapSegment to make this O(n) not O(n^2).)
-    open_segments.retain(|_seg| {
-        // Keep segments NOT being compacted.  Since we don't store paths in
-        // MmapSegment yet, we conservatively rebuild in the engine after returning.
-        false // signal engine to rebuild — see engine::post_compact_reload
-    });
-
-    // Delete old segment files.
-    for path_str in &old_path_set {
-        let full = data_dir.join(path_str);
-        if let Err(e) = fs::remove_file(&full) {
-            // Non-fatal: log and continue.  The manifest no longer references
-            // these files so they're orphans even if deletion fails.
-            tracing::warn!(path = %full.display(), err = %e, "compaction: failed to delete old segment");
+    // Nothing refers to the old files any more, so a crash here or a failed
+    // delete only wastes disk space.
+    for meta in &seg_metas {
+        let path = data_dir.join(&meta.path);
+        if let Err(e) = crash_point().and_then(|()| fs::remove_file(&path)) {
+            tracing::warn!(path = %path.display(), err = %e, "compaction: failed to delete old segment");
         }
     }
-
-    // Open the new compacted segment.
-    let new_seg = MmapSegment::open(&seg_abs)?;
-    open_segments.push(Arc::new(new_seg));
 
     tracing::info!(
         date,
@@ -213,7 +165,7 @@ pub fn maybe_compact(
 /// Merges all rows for `symbol_id` from all segment readers.
 ///
 /// Performs a k-way merge using a min-heap ordered by (ts, trade_id).
-/// Duplicate trade_ids are dropped — only the first occurrence is kept.
+/// A trade that is in more than one segment is kept once.
 fn merge_symbol(symbol_id: SymbolId, readers: &[SegmentReader]) -> Result<Vec<Trade>, Error> {
     // Collect all batches for this symbol across all segments.
     let mut per_seg: Vec<Vec<ColumnBatch>> = readers
@@ -250,8 +202,7 @@ fn merge_symbol(symbol_id: SymbolId, readers: &[SegmentReader]) -> Result<Vec<Tr
     // Sort by (ts, trade_id) — the segment ordering contract.
     all_trades.sort_unstable_by_key(|t| (t.ts, t.trade_id));
 
-    // Dedup by trade_id.
-    all_trades.dedup_by_key(|t| t.trade_id);
+    all_trades.dedup_by_key(|t| (t.ts, t.trade_id));
 
     Ok(all_trades)
 }
@@ -301,7 +252,7 @@ mod tests {
         }
     }
 
-    /// Writes `trades` as a segment file, returns the path and meta.
+    /// Writes `trades` as a segment file.
     fn write_segment(
         data_dir: &Path,
         date: &str,
@@ -309,7 +260,7 @@ mod tests {
         symbol_id: SymbolId,
         trades: &[Trade],
         dict: &BTreeMap<SymbolId, String>,
-    ) -> (PathBuf, SegmentMeta) {
+    ) -> SegmentMeta {
         let seg_dir = data_dir.join("segments").join(date);
         fs::create_dir_all(&seg_dir).unwrap();
         let rel = format!("segments/{date}/{generation}.tkdb");
@@ -320,33 +271,30 @@ mod tests {
         let bytes = w.finish(dict).unwrap();
         fs::write(&abs, &bytes).unwrap();
 
-        let meta = SegmentMeta {
+        SegmentMeta {
             path: rel,
             date: date.to_owned(),
             min_ts: trades.first().map(|t| t.ts).unwrap_or(0),
             max_ts: trades.last().map(|t| t.ts).unwrap_or(0),
             row_count: trades.len() as u64,
             generation,
-        };
-        (abs, meta)
+        }
     }
 
     #[test]
     fn compaction_below_trigger_no_op() {
         let dir = TempDir::new();
         let mut manifest = Manifest::load(dir.path()).unwrap();
-        let mut open_segs: Vec<Arc<MmapSegment>> = Vec::new();
 
         // Add fewer segments than the trigger.
         for i in 0..COMPACTION_TRIGGER {
             let trades = vec![make_trade(1, i as i64 * 1000, i as u64)];
             let dict: BTreeMap<u32, String> = [(1, "SYM".to_owned())].into();
-            let (abs, meta) = write_segment(dir.path(), "2024-01-01", i as u32, 1, &trades, &dict);
+            let meta = write_segment(dir.path(), "2024-01-01", i as u32, 1, &trades, &dict);
             manifest.add_segment(meta).unwrap();
-            open_segs.push(Arc::new(MmapSegment::open(&abs).unwrap()));
         }
 
-        let ran = maybe_compact(dir.path(), "2024-01-01", &mut manifest, &mut open_segs).unwrap();
+        let ran = maybe_compact(dir.path(), "2024-01-01", &mut manifest).unwrap();
         assert!(!ran, "should not compact below trigger");
         assert_eq!(
             manifest.segment_count_for_date("2024-01-01"),
@@ -358,7 +306,6 @@ mod tests {
     fn compaction_merges_and_deduplicates() {
         let dir = TempDir::new();
         let mut manifest = Manifest::load(dir.path()).unwrap();
-        let mut open_segs: Vec<Arc<MmapSegment>> = Vec::new();
         let dict: BTreeMap<u32, String> = [(1, "SYM".to_owned())].into();
 
         // Write COMPACTION_TRIGGER + 1 segments. Last two share trade_ids to test dedup.
@@ -373,9 +320,8 @@ mod tests {
                     )
                 })
                 .collect();
-            let (abs, meta) = write_segment(dir.path(), "2024-01-01", i as u32, 1, &trades, &dict);
+            let meta = write_segment(dir.path(), "2024-01-01", i as u32, 1, &trades, &dict);
             manifest.add_segment(meta).unwrap();
-            open_segs.push(Arc::new(MmapSegment::open(&abs).unwrap()));
         }
 
         let total_before: u64 = manifest
@@ -384,7 +330,7 @@ mod tests {
             .map(|m| m.row_count)
             .sum();
 
-        let ran = maybe_compact(dir.path(), "2024-01-01", &mut manifest, &mut open_segs).unwrap();
+        let ran = maybe_compact(dir.path(), "2024-01-01", &mut manifest).unwrap();
         assert!(ran, "should compact above trigger");
 
         // After compaction: exactly 1 segment for this date.

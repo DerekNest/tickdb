@@ -311,3 +311,13 @@ async fn empty_ingest_is_ok() {
     let resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(resp["ingested"], 0);
 }
+
+#[tokio::test]
+async fn a_symbol_name_too_long_to_store_is_a_bad_request() {
+    let dir = TempDir::new();
+    let app = build_router(make_state(&dir));
+    let trades = vec![trade_json(1, 100, 0, 1, 0, 1)];
+    let body = ingest_body(&"A".repeat(65_536), trades);
+    let (status, _) = post_json(app, "/ingest", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

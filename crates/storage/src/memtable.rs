@@ -8,9 +8,10 @@
 ///
 /// # Flush contract
 ///
-/// `drain_sorted` returns trades per symbol, sorted by `(ts, trade_id)` and
-/// deduplicated on `trade_id`.  This is the canonical ordering contract for
-/// segment files.
+/// `sort` puts the trades of each symbol in `(ts, trade_id)` order, each
+/// `(ts, trade_id)` once. This is the canonical ordering contract for segment
+/// files. A flush empties the memtable only after the segment is registered,
+/// so a flush that fails loses nothing.
 ///
 /// # Size accounting
 ///
@@ -65,35 +66,25 @@ impl Memtable {
         self.buckets.keys().copied()
     }
 
-    /// Drains all trades for `symbol_id`, returning them sorted by
-    /// `(ts, trade_id)` with duplicates removed.
-    ///
-    /// Returns `None` if the symbol has no buffered trades.
-    pub fn drain_sorted(&mut self, symbol_id: SymbolId) -> Option<Vec<Trade>> {
-        let mut trades = self.buckets.remove(&symbol_id)?;
-        self.byte_size = self
-            .byte_size
-            .saturating_sub(trades.len() * BYTES_PER_TRADE);
-
-        // Sort by (ts, trade_id) — the segment ordering contract.
-        trades.sort_unstable_by_key(|t| (t.ts, t.trade_id));
-
-        // Dedup by trade_id.  After sorting, identical trade_ids are adjacent
-        // (same trade_id implies same ts because source systems assign ids
-        // monotonically within a symbol).  We keep the first occurrence.
-        trades.dedup_by_key(|t| t.trade_id);
-
-        Some(trades)
+    /// Sorts every bucket by `(ts, trade_id)` and drops repeated trades. Both
+    /// parts of the key count: a source that starts its ids again, every day
+    /// for example, uses the same id for different trades.
+    pub fn sort(&mut self) {
+        for trades in self.buckets.values_mut() {
+            trades.sort_unstable_by_key(|t| (t.ts, t.trade_id));
+            trades.dedup_by_key(|t| (t.ts, t.trade_id));
+        }
+        let rows: usize = self.buckets.values().map(Vec::len).sum();
+        self.byte_size = rows * BYTES_PER_TRADE;
     }
 
-    /// Drains ALL symbols, each sorted and deduplicated.
-    /// Returns a vec of `(symbol_id, sorted_trades)` in ascending symbol_id order.
-    pub fn drain_all_sorted(&mut self) -> Vec<(SymbolId, Vec<Trade>)> {
-        let symbols: Vec<SymbolId> = self.buckets.keys().copied().collect();
-        symbols
-            .into_iter()
-            .filter_map(|sym| self.drain_sorted(sym).map(|t| (sym, t)))
-            .collect()
+    /// Every symbol with its trades, in ascending order of symbol id.
+    pub fn iter(&self) -> impl Iterator<Item = (SymbolId, &[Trade])> {
+        self.buckets.iter().map(|(&id, trades)| (id, &trades[..]))
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
     }
 
     /// Returns a read-only iterator over all trades for `symbol_id`.
@@ -135,80 +126,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn empty_memtable() {
+    /// What a flush would write.
+    fn sorted(trades: &[Trade]) -> Vec<(SymbolId, Vec<(i64, u64)>)> {
         let mut m = Memtable::new();
+        m.insert(trades);
+        assert_eq!(m.byte_size(), trades.len() * BYTES_PER_TRADE);
+        m.sort();
+        let key = |t: &Trade| (t.ts, t.trade_id);
+        let all: Vec<_> = m
+            .iter()
+            .map(|(id, trades)| (id, trades.iter().map(key).collect::<Vec<_>>()))
+            .collect();
+        let rows: usize = all.iter().map(|(_, trades)| trades.len()).sum();
+        assert_eq!(m.byte_size(), rows * BYTES_PER_TRADE);
+        m.clear();
         assert!(m.is_empty());
         assert_eq!(m.byte_size(), 0);
-        assert!(m.drain_sorted(1).is_none());
+        all
     }
 
     #[test]
-    fn insert_and_drain_sorted() {
-        let mut m = Memtable::new();
-        // Insert out of order.
-        m.insert(&[
-            make_trade(1, 300, 3),
-            make_trade(1, 100, 1),
-            make_trade(1, 200, 2),
-        ]);
-        let trades = m.drain_sorted(1).unwrap();
-        assert_eq!(trades.len(), 3);
-        assert_eq!(trades[0].ts, 100);
-        assert_eq!(trades[1].ts, 200);
-        assert_eq!(trades[2].ts, 300);
-        assert!(m.is_empty());
+    fn sorts_each_symbol_by_ts_and_then_by_trade_id() {
+        let trades = [
+            make_trade(2, 300, 1),
+            make_trade(1, 300, 9),
+            make_trade(1, 100, 7),
+            make_trade(1, 300, 2),
+        ];
+        let want = [(1, vec![(100, 7), (300, 2), (300, 9)]), (2, vec![(300, 1)])];
+        assert_eq!(sorted(&trades), want);
+        assert_eq!(sorted(&[]), []);
     }
 
     #[test]
-    fn dedup_by_trade_id() {
-        let mut m = Memtable::new();
-        // Same trade_id inserted twice (re-ingest scenario).
-        m.insert(&[make_trade(1, 100, 42), make_trade(1, 100, 42)]);
-        let trades = m.drain_sorted(1).unwrap();
-        assert_eq!(trades.len(), 1);
-        assert_eq!(trades[0].trade_id, 42);
-    }
-
-    #[test]
-    fn multi_symbol_isolation() {
-        let mut m = Memtable::new();
-        m.insert(&[
-            make_trade(1, 100, 1),
-            make_trade(2, 200, 2),
-            make_trade(1, 50, 3),
-        ]);
-
-        let s1 = m.drain_sorted(1).unwrap();
-        assert_eq!(s1.len(), 2);
-        assert_eq!(s1[0].ts, 50);
-
-        let s2 = m.drain_sorted(2).unwrap();
-        assert_eq!(s2.len(), 1);
-        assert_eq!(s2[0].symbol, 2);
-    }
-
-    #[test]
-    fn byte_size_tracking() {
-        let mut m = Memtable::new();
-        m.insert(&[make_trade(1, 0, 0), make_trade(1, 1, 1)]);
-        assert_eq!(m.byte_size(), 2 * BYTES_PER_TRADE);
-        m.drain_sorted(1);
-        assert_eq!(m.byte_size(), 0);
-    }
-
-    #[test]
-    fn ts_tiebreak_by_trade_id() {
-        let mut m = Memtable::new();
-        // Same ts, different trade_ids → ordered by trade_id.
-        m.insert(&[
-            make_trade(1, 100, 5),
-            make_trade(1, 100, 2),
-            make_trade(1, 100, 9),
-        ]);
-        let trades = m.drain_sorted(1).unwrap();
-        assert_eq!(trades[0].trade_id, 2);
-        assert_eq!(trades[1].trade_id, 5);
-        assert_eq!(trades[2].trade_id, 9);
+    fn drops_a_repeated_trade_but_not_a_reused_trade_id() {
+        let trades = [
+            make_trade(1, 100, 42),
+            make_trade(1, 200, 42),
+            make_trade(1, 100, 42),
+        ];
+        assert_eq!(sorted(&trades), [(1, vec![(100, 42), (200, 42)])]);
     }
 }

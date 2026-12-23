@@ -31,12 +31,7 @@ impl<'e> Iterator for Scan<'e> {
     }
 }
 
-/// Collects all batches from a scan into a single flat vec of trades.
-///
-/// Used by the reference implementations in differential tests — not on the
-/// hot path.
-/// a single flattened trade row, as produced by `collect_all` for use in
-/// differential-test reference implementations.
+/// One trade, as `collect_all` returns it.
 pub struct ScanRow {
     pub ts: i64,
     pub price_mantissa: i64,
@@ -45,6 +40,11 @@ pub struct ScanRow {
     pub side: u8,
     pub trade_id: u64,
 }
+
+/// Collects all batches from a scan into a single flat vec of trades.
+///
+/// Used by the reference implementations in differential tests — not on the
+/// hot path.
 pub fn collect_all(
     engine: &Engine,
     symbol_id: SymbolId,
@@ -66,6 +66,6 @@ pub fn collect_all(
         }
     }
     out.sort_unstable_by_key(|r| (r.ts, r.trade_id));
-    out.dedup_by_key(|r| r.trade_id);
+    out.dedup_by_key(|r| (r.ts, r.trade_id));
     Ok(out)
 }

@@ -11,6 +11,9 @@ pub enum Error {
     #[error("invalid time range: start {start} > end {end}")]
     InvalidRange { start: i64, end: i64 },
 
+    #[error("the volume of the bar at {bar_ts} is too large for 64 bits")]
+    VolumeOverflow { bar_ts: i64 },
+
     #[error("symbol not found: {0}")]
     SymbolNotFound(String),
 

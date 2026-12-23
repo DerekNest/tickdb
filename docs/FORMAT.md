@@ -120,7 +120,7 @@ The WAL (`WAL` file in the data directory) is a sequence of length-prefixed, CRC
 
 ```
 [len:    u32 LE]   byte length of payload
-[crc32: u32 LE]   crc32 of payload (not of the header itself)
+[crc32:  u32 LE]   crc32 of payload (not of the header itself)
 [payload: bytes]   hand-rolled serialization of Vec<Trade> (see below)
 ```
 
@@ -133,18 +133,19 @@ Offset 12–19  mantissa  i64    price mantissa
 Offset 20     exponent  i8     price exponent
 Offset 21–28  size      u64    quantity in minor units
 Offset 29     side      u8     0=buy 1=sell 2=unknown
-Offset 30–37  trade_id  u64    source-assigned dedup key
+Offset 30–37  trade_id  u64    source-assigned; (ts, trade_id) is the dedup key
               --------
               38 bytes total
 ```
 
 ### 2.2 Recovery contract
 
-Recovery reads records from offset 0 until:
-- **Clean EOF** (0 bytes available for the next header) — normal shutdown.
-- **Truncated header** (< 8 bytes available) — crash mid-header write; drop and stop.
-- **Truncated payload** (fewer bytes than `len` available) — crash mid-payload write; drop and stop.
-- **CRC mismatch** — returns `Error::WalCrc`; the file is considered corrupt at this point.
+Recovery reads records from offset 0. A record is good if its header is whole, `len` is a multiple of 38, `len` bytes follow, and the checksum matches. At the first one that is not:
+
+- **No good record starts at any later byte:** a crash cut the last append short. The file is truncated there, and new records follow the last good one.
+- **A good record comes later:** the file is damaged. Opening it returns `Error::WalDamaged`, and the file is left as it is. (With a policy other than `EveryWrite` a power failure can cause this too, because the disk may write later records first.)
+
+A record of no trades (8 zero bytes) does not count as a later good record, since zeros are also what a crash can leave behind.
 
 Under `FsyncPolicy::EveryWrite`, all returned `ingest()` calls are durable: the WAL record was fsynced before the call returned, so no acked write can be lost.
 
@@ -152,7 +153,7 @@ Under `FsyncPolicy::EveryWrite`, all returned `ingest()` calls are durable: the 
 
 ## 3. Manifest (`MANIFEST`)
 
-JSON array of segment metadata objects. Written via write-temp + atomic rename (`MANIFEST.tmp → MANIFEST`).
+JSON array of segment metadata objects. Written via write-temp + atomic rename (`MANIFEST.tmp → MANIFEST`), then the directory is synced.
 
 ```json
 [

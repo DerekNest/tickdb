@@ -169,6 +169,9 @@ pub struct ColumnBatch {
 
 // ── Segment writer ─────────────────────────────────────────────────────────────
 
+/// Longest symbol name that fits the footer, in bytes.
+pub const MAX_SYMBOL_NAME_LEN: usize = u16::MAX as usize;
+
 /// Builds a segment file in memory.
 ///
 /// Usage:

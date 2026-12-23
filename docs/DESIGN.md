@@ -78,7 +78,7 @@ In version 1 the five columns of a block shared one zstd frame, so a VWAP had to
 
 Three fsync policies (§2.3):
 - `EveryWrite`: fsync inside `ingest()` before returning. Acked writes survive SIGKILL + power loss. Throughput limited by disk latency (~100–500 µs per fsync on NVMe).
-- `EveryNMs(50)`: default. Groups fsyncs into 50 ms windows. Up to 50 ms of unacked writes at risk; throughput ~20× higher.
+- `EveryNMs(50)`: default. A write syncs the file if the last sync was at least 50 ms ago. A power failure can lose the writes since the last sync, which were already acknowledged. There is no timer: if writes stop, the last ones are synced by the next write or a flush, or when the OS writes the file out. A crash of the process alone loses nothing.
 - `Never`: test use only.
 
 Flush triggers (§2.3): memtable ≥ 256 MiB **or** WAL ≥ 1 GiB — whichever comes first.
@@ -89,16 +89,31 @@ Segments are write-once: once atomically renamed into place, they are never modi
 
 ### Crash-recovery correctness argument
 
-On restart, the engine:
-1. Loads MANIFEST — lists all segments that completed their atomic rename.
-2. Replays the WAL — recovers all batches for which `ingest()` returned `Ok(())` under `EveryWrite`.
-3. Inserts WAL batches into a fresh memtable. A batch can now be in both the memtable and an already-flushed segment. Nothing removes the second copy on disk until a compaction, so queries do: where the time ranges of blocks or of the memtable overlap, `Engine::scan_units` returns them as one unit, merged in `(ts, trade_id)` order with each trade once. Blocks that overlap nothing, the usual case, skip the merge. (Until December 22, 2026 only the memtable was deduplicated and such trades were counted twice.)
+The rule: a trade that `ingest()` accepted is at every moment in the WAL, or in a segment that the manifest lists, or both.
 
-The only case where data loss is correct behaviour: batches where `ingest()` had not yet returned (in-flight writes at kill time). These were never acked to the caller.
+- *Files.* The manifest, the symbol table and the segments are written to a temporary file, synced, renamed into place, and the directory is synced (`files.rs`). So each of them is the old version or the new one, never a part.
+- *Flush.* The segment is written, then registered in the manifest, and only then are the memtable and the WAL emptied. A flush that stops or fails before that leaves all rows where they were.
+- *Compaction.* One save of the manifest swaps the old segments for the merged one. The old files are deleted after that.
+- *WAL.* A crash can only damage the end of the log, because each append starts after the last good record. On opening, what is left of an unfinished record is cut off, so that the next append follows a good record. If a good record comes after a bad one, the file was damaged in some other way, and opening it is an error. After an append that failed, for example because the disk was full, the WAL takes no more writes until it was emptied or opened again.
+
+On restart the engine loads the manifest, opens its segments and puts the WAL's batches into a new memtable. A batch can now be in the memtable and in a segment. Nothing removes the second copy on disk until a compaction, so queries do: where the time ranges of blocks or of the memtable overlap, `Engine::scan_units` returns them as one unit, merged in `(ts, trade_id)` order with each trade once. Blocks that overlap nothing, the usual case, skip the merge.
+
+What can be lost: a batch whose `ingest()` had not returned, and with a policy other than `EveryWrite` the writes since the last sync if the machine loses power.
+
+The tests stop a flush and a compaction at every step that touches the disk, and cut, zero and change the last WAL record at every byte.
+
+**Bugs found here on December 22, 2026.** All of them were older, and the earlier crash tests missed them because they only ever stopped between two operations:
+
+- What a crash left of a WAL record stayed in the file, and new records went after it. The next start failed, and the acknowledged writes behind the bad record could not be read.
+- Compaction saved the manifest twice, first without the old segments and then with the new one. A crash in between lost the whole date.
+- A flush emptied the memtable first. If writing the segment failed, the next flush that worked emptied the WAL as well, and the rows were gone.
+- Trades were deduplicated by `trade_id` alone, so a source that starts its ids again lost trades. The key is `(ts, trade_id)` now, as it already was in queries.
+- A symbol name over 65,535 bytes was written with a wrong length, and the database did not open again.
+- After a crash between a flush and emptying the WAL, trades were counted twice.
 
 ### Compaction (Phase 1.5 — milestone 4)
 
-Size-tiered: `Engine::maybe_compact` (`POST /admin/compact`, not automatic), when a date partition exceeds 8 segments, performs a k-way merge (by symbol, ts, trade_id) into a single generation-N+1 segment. Old segments are removed from the manifest, then physically deleted. Readers holding `Arc<MmapSegment>` continue reading safely — the OS keeps the inode alive until the last Arc drops.
+Size-tiered: `Engine::maybe_compact` (`POST /admin/compact`, not automatic), when a date partition exceeds 8 segments, performs a k-way merge (by symbol, ts, trade_id) into a single generation-N+1 segment. One save of the manifest swaps the old segments for it, then their files are deleted. Readers holding `Arc<MmapSegment>` continue reading safely — the OS keeps the inode alive until the last Arc drops.
 
 ---
 

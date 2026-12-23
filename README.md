@@ -15,8 +15,9 @@ use.
   the same trades at the same zstd level takes 3.99, and the one DuckDB
   writes from the CSV 6.72.
 - **Storage engine** (`crates/storage`): WAL + memtable + manifest +
-  mmap'd segments, with a proven crash-recovery argument and size-tiered
-  compaction.
+  mmap'd segments, and size-tiered compaction. Tests stop a flush and a
+  compaction at every step that touches the disk and check that no
+  acknowledged trade is lost.
 - **Query engine** (`crates/query`): OHLCV resample, VWAP, top-N, and a
   two-pointer as-of join — every kernel checked against a naive reference
   implementation across 50 seeds in differential tests. Overlapping
