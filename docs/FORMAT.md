@@ -179,7 +179,7 @@ JSON object mapping UTF-8 symbol names to u32 ids. Written via write-temp + atom
 
 ### 5.1 LEB128 varint (unsigned)
 
-Emit 7 bits per byte, LSB first. Set bit 7 (continuation bit) on all bytes except the last. A u64 fits in at most 10 bytes. Decoder returns `Error::VarintOverflow` after reading 10 bytes without a terminating byte.
+Emit 7 bits per byte, LSB first. Set bit 7 (continuation bit) on all bytes except the last. A u64 fits in at most 10 bytes. If 10 bytes pass without a terminating byte, the decoder returns `Error::VarintOverflow` when more input follows and `Error::Truncated` when it does not.
 
 ### 5.2 Zigzag mapping (signed → unsigned)
 
@@ -214,7 +214,7 @@ Block-level price header (2 bytes before the mantissa stream):
 [deltas:   zigzag+varint...]
 ```
 
-If rescaling any mantissa to the common exponent would overflow i64, the block falls back to the f64-XOR path: each price is converted to f64, the first stored raw (8 bytes LE), and successive values stored as `zigzag(bits(f64[i]) XOR bits(f64[i-1]))` varint.
+Prices that would overflow i64 at the common exponent go into separate blocks. Files written before December 22, 2026 can instead have such a block that falls back to the f64-XOR path: each price is converted to f64, the first stored raw (8 bytes LE), and successive values stored as `zigzag(bits(f64[i]) XOR bits(f64[i-1]))` varint.
 
 ### 5.5 Run-length encoding (side column)
 

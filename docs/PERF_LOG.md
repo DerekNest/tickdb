@@ -442,22 +442,23 @@ DuckDB.
 memory; several queries at once; the as-of join against anything; whether a
 DuckDB expert could write a faster OHLCV query than the tuned one used here.
 
-**Found along the way, not fixed** (none of them changed by this work):
+**Found along the way, fixed later** (December 22, 2026; tests are in
+`crates/query/tests/scan_correctness.rs` unless named):
 
-- `collect_trades` and the as-of join read whole blocks and don't filter
-  rows by the requested range, so a sub-range query over flushed data can
-  include rows outside the range (read from the code, not tested).
-- OHLCV `open`/`close` follow scan order. If late data is flushed in a later
-  segment, a bar that spans both segments gets the wrong open or close.
-- A price block that takes the f64 fallback path reports exponent 0 while its
-  mantissas are at exponent -8.
-- Memtable batches take the price exponent from the first trade of each
-  4,096-row chunk.
-- The price parser overflows on fractions of 19 or more digits.
-- `docs/FORMAT.md` section 5.1 describes the varint overflow rule slightly
-  differently from the code.
-- The comment at the top of `crates/query/src/agg.rs` still says the
-  100M rows/s/core target is met. It is not (about 61–80M at one thread).
-- `fuzz/Cargo.toml` doesn't build from the repo root (no `[workspace]`
-  table and not excluded from the root workspace).
-- `target/` and `bench/tickdb_bench_rs/target/` are tracked in git.
+- `collect_trades` returned whole blocks, so a sub-range query over flushed
+  data included trades outside the range. The as-of join did not, but it
+  missed a match that lay just before the start of the range.
+- OHLCV `open`/`close` followed scan order. If late data was flushed in a
+  later segment, a bar that spanned both segments got the wrong open or close.
+- A price block that took the f64 fallback path reported exponent 0 while its
+  mantissas were at exponent -8. The writer no longer uses that path.
+- Memtable batches took the price exponent from the first trade of each
+  4,096-row chunk, so 100.25 next to a price with one decimal read as 1002.5.
+- The price parser overflowed on fractions of 19 or more digits.
+- The comment at the top of `crates/query/src/agg.rs` said the 100M
+  rows/s/core target was met. It is not (about 61-80M at one thread).
+- `target/` and `bench/tickdb_bench_rs/target/` were tracked in git.
+- Not on the original list, and the worst of them: after a crash or a Raft
+  log replay, trades that were both in a segment and in the memtable were
+  counted twice by OHLCV, VWAP and top N. `docs/DESIGN.md` claimed
+  deduplication covered this. It only covered the memtable.

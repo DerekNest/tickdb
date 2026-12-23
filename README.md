@@ -17,7 +17,9 @@ use.
   compaction.
 - **Query engine** (`crates/query`): OHLCV resample, VWAP, top-N, and a
   two-pointer as-of join — every kernel checked against a naive reference
-  implementation across 50 seeds in differential tests. Queries decode only
+  implementation across 50 seeds in differential tests. Overlapping
+  segments and replayed writes are merged so that every trade counts once,
+  in time order. Queries decode only
   the columns they read and work on blocks on several threads, merged in
   block order so the result does not depend on the thread count. On one
   synthetic 2,000,000-trade dataset, on one laptop, OHLCV 1-minute bars run
@@ -31,8 +33,8 @@ use.
 - **HTTP + real TCP transport** (`crates/server`): axum HTTP API with
   Arrow IPC streaming responses, and a real multi-node Raft transport
   (chunked snapshot transfer, TCP framing) verified against a genuine
-  3-process cluster on localhost and a 3-node Docker Compose cluster —
-  not just the simulator.
+  3-process cluster on localhost and, in CI, a 3-node Docker Compose
+  cluster whose leader is killed and restarted — not just the simulator.
 
 ## Architecture
 
@@ -105,7 +107,7 @@ cargo run -p server --release -- --data-dir ./data --port 8080
 ```bash
 cargo test --workspace
 cargo test -p sim --test campaign chaos_campaign_1000_seeds --release  # ~3 min
-./bench/chaos_demo.sh   # needs docker
+./bench/chaos_demo.sh   # needs docker, jq and python3 with pyarrow
 ```
 
 See `docs/DESIGN.md` for the full design rationale (why delta-of-delta,

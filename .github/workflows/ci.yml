@@ -40,6 +40,29 @@ jobs:
       - name: test
         run: cargo test --all
 
+  chaos:
+    name: 3-node Docker chaos test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pyarrow
+      - run: docker compose build
+      # Kills the leader's container, restarts it, and checks every node's
+      # answers against the trades that were sent. Three rounds, because which
+      # node leads and when it dies differ from run to run.
+      - name: Kill and restart the leader, 3 times on fresh clusters
+        run: |
+          for round in 1 2 3; do
+            echo "::group::round $round"
+            ./bench/chaos_demo.sh
+            docker compose down -v
+            echo "::endgroup::"
+          done
+      - name: Node logs
+        if: failure()
+        run: docker compose logs --no-color
+
   fuzz-smoke:
     name: fuzz smoke (60s/target)
     runs-on: ubuntu-latest

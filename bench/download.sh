@@ -4,15 +4,11 @@
 #
 # Binance publishes daily aggTrades dumps as zipped CSVs at a stable public
 # URL pattern — no API key needed. This grabs one day of BTCUSDT by default
-# (~15-25M rows, ~1GB uncompressed), which is plenty to exercise realistic
+# (2 million rows and 160 MB for December 15, 2026), which is enough to exercise realistic
 # compression ratios and query latencies; pass --days N for more.
 #
-# NOTE: `data.binance.vision` was not reachable from the sandboxed
-# environment that wrote this script (outside its network allowlist), so
-# this has not been run for real — the URL pattern and CSV shape are
-# documented and stable (Binance has used this exact layout for years), and
-# match the CSV parser in `crates/cli/src/csv.rs` field-for-field, but
-# you're the first real execution of this script.
+# Files from 2025-01-01 on have microsecond timestamps, an eighth column and no
+# header. The CLI reads both kinds.
 #
 # Usage:
 #   ./bench/download.sh                       # 1 day of BTCUSDT

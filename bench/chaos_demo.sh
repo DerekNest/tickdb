@@ -22,7 +22,8 @@
 # CI runs this script on every pull request (job "chaos" in
 # .github/workflows/ci.yml).
 #
-# Requires: bash 4+, docker, docker compose (v2 CLI), curl, jq, python3.
+# Requires: bash 4+, docker, docker compose (v2 CLI), curl, jq, python3
+# with pyarrow (to read the Arrow responses).
 #
 # Usage:
 #   ./bench/chaos_demo.sh
@@ -154,11 +155,22 @@ trap 'rm -rf "$work_dir"' EXIT
 ingest() {
     gen_ingest_body "$1" "$2" > "$work_dir/$1.json"
     local resp index
-    resp=$(curl -s --max-time 30 -X POST "http://127.0.0.1:${leader_port}/ingest" \
-        -H "Content-Type: application/json" -d "@$work_dir/$1.json")
-    index=$(echo "$resp" | jq -r '.committed_index // empty')
-    [ -n "$index" ] || fail "ingest did not return a committed_index: $resp"
-    log "trades $1 to $2 committed at index $index"
+    # A write can be refused because leadership moved. Sending it again is
+    # safe (trades are deduplicated by timestamp and trade_id), so do what a
+    # client should: find the leader and retry.
+    for _ in $(seq 20); do
+        leader_port=$(find_leader_port) || { sleep 0.2; continue; }
+        resp=$(curl -s --max-time 30 -X POST "http://127.0.0.1:${leader_port}/ingest" \
+            -H "Content-Type: application/json" -d "@$work_dir/$1.json" || true)
+        index=$(echo "$resp" | jq -r '.committed_index // empty' 2>/dev/null || true)
+        if [ -n "$index" ]; then
+            log "trades $1 to $2 committed at index $index"
+            return 0
+        fi
+        log "  refused, retrying: $resp"
+        sleep 0.2
+    done
+    fail "trades $1 to $2 were never accepted"
 }
 
 log "ingesting $N_TRADES synthetic trades through the leader..."
@@ -178,6 +190,7 @@ for p in "${PORTS[@]}"; do
     log "  node on $p: trades_response_bytes=$size"
 done
 
+leader_port=$(find_leader_port) || fail "no leader before the kill"
 # Identify which docker-compose service is currently the leader, so we can
 # kill the right container.
 leader_node_id=$(curl -s "http://127.0.0.1:${leader_port}/raft/status" | jq -r '.node_id')
@@ -242,15 +255,14 @@ log "restarted node caught up ($size bytes)"
 
 log "comparing every node's answers with the trades that were sent..."
 python3 - "$work_dir" "${PORTS[@]}" <<'PYEOF' || fail "nodes do not give the right answers"
-import glob, json, sys, urllib.request
+import glob, json, math, sys, urllib.request
+import pyarrow as pa
 
 work_dir, ports = sys.argv[1], sys.argv[2:]
-trades = [t for f in glob.glob(f"{work_dir}/*.json") for t in json.load(open(f))["trades"]]
-# Sizes differ from trade to trade, so counting part of the data twice moves
-# the VWAP. Counting all of it twice does not, but it doubles the volume in
-# the bars, which are compared with the nodes that never restarted.
-notional = sum(t["price_mantissa"] * t["size"] for t in trades) / 100
-want = notional / sum(t["size"] for t in trades)
+sent = [t for f in glob.glob(f"{work_dir}/*.json") for t in json.load(open(f))["trades"]]
+sent.sort(key=lambda t: (t["ts"], t["trade_id"]))
+volume = sum(t["size"] for t in sent)
+vwap = sum(t["price_mantissa"] * t["size"] for t in sent) / 100 / volume
 
 
 def get(port, path):
@@ -258,19 +270,44 @@ def get(port, path):
         return r.read()
 
 
-bad = False
-for port in ports:
-    vwap = json.loads(get(port, "/query/vwap?symbol=BTCUSDT"))["vwap"]
-    ok = vwap is not None and abs(vwap - want) <= 1e-9 * want
-    bad |= not ok
-    print(f"  vwap on {port}: {vwap} (sent trades: {want}) {'OK' if ok else 'WRONG'}")
+def table(port, path):
+    return pa.ipc.open_stream(get(port, path)).read_all().to_pydict()
 
-for path in ("/query/bars?symbol=BTCUSDT&interval_ns=1000000000", "/query/trades?symbol=BTCUSDT"):
-    answers = {port: get(port, path) for port in ports}
-    same = len(set(answers.values())) == 1
-    bad |= not same
-    sizes = ", ".join(f"{p}: {len(a)} bytes" for p, a in answers.items())
-    print(f"  {path}: {'identical on every node' if same else 'DIFFERENT'} ({sizes})")
+
+bad = False
+
+
+def check(port, what, ok):
+    global bad
+    bad |= not ok
+    print(f"  node on {port}: {what} {'OK' if ok else 'WRONG'}")
+
+
+def close(a, b):  # sums of floats depend on the order of adding
+    return math.isclose(a, b, rel_tol=1e-9)
+
+
+reference = None
+for port in ports:
+    trades = table(port, "/query/trades?symbol=BTCUSDT")
+    check(port, f"{len(trades['ts'])} trades, {len(sent)} sent", [
+        trades["ts"], trades["price"], trades["size"], trades["trade_id"]
+    ] == [
+        [t["ts"] for t in sent], [t["price_mantissa"] * 10.0 ** -2 for t in sent],
+        [t["size"] for t in sent], [t["trade_id"] for t in sent]
+    ])
+
+    got = json.loads(get(port, "/query/vwap?symbol=BTCUSDT"))["vwap"]
+    check(port, f"vwap {got}, sent trades give {vwap}", got is not None and close(got, vwap))
+
+    bars = table(port, "/query/bars?symbol=BTCUSDT&interval_ns=1000000000")
+    check(port, f"{sum(bars['volume'])} volume in {len(bars['ts'])} bars, {volume} sent",
+          sum(bars["volume"]) == volume)
+    bar_vwaps = bars.pop("vwap")
+    if reference is None:
+        reference = bars, bar_vwaps
+    check(port, "bars match the first node's",
+          bars == reference[0] and all(map(close, bar_vwaps, reference[1])))
 sys.exit(bad)
 PYEOF
 

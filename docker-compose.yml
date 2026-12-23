@@ -9,12 +9,7 @@
 # 18082/19002) so the chaos script and a human with curl can reach any
 # node directly from outside the compose network.
 #
-# Verified (Nov 2026): `docker compose up` brings all three nodes up and
-# they form a cluster cleanly over the compose network. The flags below
-# match the real `tickdb-server --help` surface, which was first confirmed
-# by a live 3-process run outside Docker.
-
-version: "3.8"
+# CI starts this cluster and runs the chaos test on every pull request.
 
 services:
   node0:
