@@ -15,7 +15,13 @@
 /// # Read path
 ///
 /// Reads merge live segments (mmap'd) ∪ memtable (sorted on the fly).
-/// The memtable is always "newer" than any flushed segment.
+///
+/// The same trade can be in two of those places. Raft applies its whole log
+/// again after a restart, and WAL recovery replays writes that had already
+/// reached a segment if the process died between registering the segment and
+/// truncating the WAL. Late trades can also land in a newer segment than
+/// trades that came after them. `scan_units` hides both: it returns the data
+/// in time order with every trade once, and all queries go through it.
 ///
 /// # Thread safety
 ///
@@ -32,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use format::compress::COMPRESS_ZSTD3;
-use format::segment::{BlockMeta, ColumnBatch, RawBlock, SegmentReader, SegmentWriter};
+use format::segment::{BlockMeta, ColumnBatch, SegmentReader, SegmentWriter};
 use format::types::{SymbolId, Trade};
 
 use crate::error::Error;
@@ -50,24 +56,6 @@ const SEGMENTS_SUBDIR: &str = "segments";
 /// WAL filename within data_dir.
 const WAL_FILENAME: &str = "WAL";
 
-/// One item of `Engine::scan_blocks`.
-#[derive(Debug)]
-pub enum ScanChunk {
-    /// A segment block, checked and decompressed, with no column decoded.
-    Block(RawBlock),
-    /// Memtable rows, already in column form.
-    Batch(ColumnBatch),
-}
-
-impl ScanChunk {
-    pub fn symbol_id(&self) -> SymbolId {
-        match self {
-            ScanChunk::Block(block) => block.symbol_id,
-            ScanChunk::Batch(batch) => batch.symbol_id,
-        }
-    }
-}
-
 /// One independent piece of a scan, not read yet (see `Engine::scan_units`).
 ///
 /// Only read-only things are inside: a shared reference to a segment's
@@ -82,27 +70,184 @@ pub enum ScanUnit<'e> {
     },
     /// Memtable rows, already in column form.
     Batch(ColumnBatch),
+    /// Blocks and batches from different places (two segments, or a segment
+    /// and the memtable) whose time ranges touch. They may interleave or
+    /// hold the same trades, so they have to be merged: `batches` does that.
+    /// Never holds another `Overlap`.
+    Overlap(Vec<ScanUnit<'e>>),
 }
 
-impl ScanUnit<'_> {
+impl<'e> ScanUnit<'e> {
     pub fn symbol_id(&self) -> SymbolId {
         match self {
             ScanUnit::Block { meta, .. } => meta.symbol_id,
             ScanUnit::Batch(batch) => batch.symbol_id,
+            ScanUnit::Overlap(units) => units[0].symbol_id(),
         }
     }
 
-    /// Reads the unit: a block is checked and decompressed, a batch is
-    /// handed over as it is.
-    pub fn read(self) -> Result<ScanChunk, Error> {
+    /// The unit's rows, decoded, sorted by `(ts, trade_id)` and with every
+    /// trade once. A block is read whole, so rows outside the scan's range
+    /// can be among them. More than one batch comes back only when an
+    /// overlap mixes prices with different exponents.
+    pub fn batches(&self) -> Result<Vec<ColumnBatch>, Error> {
         match self {
-            ScanUnit::Block { reader, meta } => reader
-                .read_block(meta)
-                .map(ScanChunk::Block)
-                .map_err(Error::Format),
-            ScanUnit::Batch(batch) => Ok(ScanChunk::Batch(batch)),
+            ScanUnit::Block { reader, meta } => Ok(vec![reader.read_block(meta)?.decode_all()?]),
+            ScanUnit::Batch(batch) => Ok(vec![batch.clone()]),
+            ScanUnit::Overlap(units) => {
+                let mut parts = Vec::with_capacity(units.len());
+                for unit in units {
+                    parts.extend(unit.batches()?);
+                }
+                Ok(merge_batches(&parts))
+            }
         }
     }
+
+    /// Smallest and largest ts of any row, without reading a block.
+    fn ts_span(&self) -> (i64, i64) {
+        match self {
+            ScanUnit::Block { meta, .. } => (meta.min_ts, meta.max_ts),
+            // Memtable batches are never empty and are sorted by ts.
+            ScanUnit::Batch(batch) => (batch.ts[0], batch.ts[batch.ts.len() - 1]),
+            ScanUnit::Overlap(units) => units.iter().fold((i64::MAX, i64::MIN), |span, unit| {
+                let (lo, hi) = unit.ts_span();
+                (span.0.min(lo), span.1.max(hi))
+            }),
+        }
+    }
+
+    /// Which segment the unit is from; `None` for the memtable. Units from
+    /// one source are sorted and share no trade with each other.
+    fn source(&self) -> Option<*const SegmentReader> {
+        match self {
+            ScanUnit::Block { reader, .. } => Some(*reader as *const SegmentReader),
+            ScanUnit::Batch(_) | ScanUnit::Overlap(_) => None,
+        }
+    }
+}
+
+/// Puts `units` in time order and groups the ones that have to be merged
+/// into `ScanUnit::Overlap`s. Afterwards no trade is in two units, and every
+/// row of a unit comes before every row of the next one (rows at the very
+/// same ts may be split over two units of one source).
+///
+/// Data that arrived in order needs no merging: segments cover separate
+/// times, so each block stays a unit of its own and nothing is read here.
+/// Only the zone maps are looked at, so this costs a sort of the unit list.
+fn group_overlaps(mut units: Vec<ScanUnit<'_>>) -> Vec<ScanUnit<'_>> {
+    units.sort_by_key(|unit| unit.ts_span());
+
+    // The list can be cut before units[i] if no unit from i on touches a
+    // unit before i that came from another source. Only the largest max_ts
+    // so far matters, and the largest one from any other source than that.
+    let mut cuts = vec![false; units.len()];
+    let mut top: Option<(i64, Option<*const SegmentReader>)> = None;
+    let mut second: Option<i64> = None;
+
+    // next_other[i]: min_ts of the first unit after i from another source than
+    // units[i], or None. Later units start no earlier than that one.
+    let mut next_other: Vec<Option<i64>> = vec![None; units.len()];
+    for i in (0..units.len().saturating_sub(1)).rev() {
+        next_other[i] = if units[i + 1].source() != units[i].source() {
+            Some(units[i + 1].ts_span().0)
+        } else {
+            next_other[i + 1]
+        };
+    }
+
+    for (i, unit) in units.iter().enumerate() {
+        let (min_ts, max_ts) = unit.ts_span();
+        let source = unit.source();
+        cuts[i] = match top {
+            None => true,
+            Some((top_max, top_source)) if top_source == source => {
+                second.is_none_or(|max| min_ts > max)
+                    && next_other[i].is_none_or(|next_min| next_min > top_max)
+            }
+            Some((top_max, _)) => min_ts > top_max,
+        };
+
+        match top {
+            Some((top_max, top_source)) if top_source == source => {
+                top = Some((top_max.max(max_ts), source));
+            }
+            Some((top_max, _)) if max_ts > top_max => {
+                second = Some(top_max);
+                top = Some((max_ts, source));
+            }
+            Some(_) => second = Some(second.map_or(max_ts, |max| max.max(max_ts))),
+            None => top = Some((max_ts, source)),
+        }
+    }
+
+    let mut groups: Vec<Vec<ScanUnit<'_>>> = Vec::new();
+    for (unit, cut) in units.into_iter().zip(cuts) {
+        match groups.last_mut() {
+            Some(group) if !cut => group.push(unit),
+            _ => groups.push(vec![unit]),
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|group| {
+            if group.iter().all(|unit| unit.source() == group[0].source()) {
+                group
+            } else {
+                vec![ScanUnit::Overlap(group)]
+            }
+        })
+        .collect()
+}
+
+/// Merges batches of one symbol into rows sorted by `(ts, trade_id)`, each
+/// trade once (the copy from the earliest batch). The result is cut into a
+/// new batch wherever the price exponent changes.
+fn merge_batches(parts: &[ColumnBatch]) -> Vec<ColumnBatch> {
+    // (ts, trade_id, part, row): the last two make the order of copies fixed.
+    let mut rows: Vec<(i64, u64, usize, usize)> = Vec::new();
+    for (p, part) in parts.iter().enumerate() {
+        rows.extend((0..part.ts.len()).map(|r| (part.ts[r], part.trade_id[r], p, r)));
+    }
+    rows.sort_unstable();
+    rows.dedup_by_key(|&mut (ts, trade_id, _, _)| (ts, trade_id));
+
+    rows.chunk_by(|a, b| parts[a.2].exponent == parts[b.2].exponent)
+        .map(|run| ColumnBatch {
+            symbol_id: parts[run[0].2].symbol_id,
+            ts: run.iter().map(|row| row.0).collect(),
+            price_mantissa: run
+                .iter()
+                .map(|row| parts[row.2].price_mantissa[row.3])
+                .collect(),
+            exponent: parts[run[0].2].exponent,
+            size: run.iter().map(|row| parts[row.2].size[row.3]).collect(),
+            side: run.iter().map(|row| parts[row.2].side[row.3]).collect(),
+            trade_id: run.iter().map(|row| row.1).collect(),
+        })
+        .collect()
+}
+
+/// Drops the rows outside `[ts_start, ts_end]` from a batch sorted by ts.
+/// `None` if nothing is left.
+fn trim(mut batch: ColumnBatch, ts_start: i64, ts_end: i64) -> Option<ColumnBatch> {
+    let lo = batch.ts.partition_point(|&ts| ts < ts_start);
+    let hi = batch.ts.partition_point(|&ts| ts <= ts_end);
+    if lo >= hi {
+        return None;
+    }
+    if (lo, hi) != (0, batch.ts.len()) {
+        fn cut<T>(column: &mut Vec<T>, lo: usize, hi: usize) {
+            column.truncate(hi);
+            column.drain(..lo);
+        }
+        cut(&mut batch.ts, lo, hi);
+        cut(&mut batch.price_mantissa, lo, hi);
+        cut(&mut batch.size, lo, hi);
+        cut(&mut batch.side, lo, hi);
+        cut(&mut batch.trade_id, lo, hi);
+    }
+    Some(batch)
 }
 
 pub struct Engine {
@@ -355,57 +500,39 @@ impl Engine {
         Ok(())
     }
 
-    /// Scans all data for `symbol_id` in `[ts_start, ts_end]`.
-    ///
-    /// Returns batches from flushed segments first, then from the memtable.
-    /// Callers are responsible for merging and deduplicating across batches if
-    /// an exact-ordered result is needed (the query layer does this).
+    /// The trades of `symbol_id` with `ts_start <= ts <= ts_end`, in batches,
+    /// sorted by ts and with every trade once. A block is read only when the
+    /// caller asks for its batch.
     pub fn scan(
         &self,
         symbol_id: SymbolId,
         ts_start: i64,
         ts_end: i64,
     ) -> impl Iterator<Item = Result<ColumnBatch, Error>> + '_ {
-        // Segment batches from all open segment files.
-        let seg_iter = self.open_segments.iter().flat_map(move |seg| {
-            seg.reader
-                .scan(symbol_id, ts_start, ts_end)
-                .map(|r| r.map_err(Error::Format))
-                .collect::<Vec<_>>()
-                .into_iter()
-        });
-
-        // Memtable batch — materialised from the in-memory buffer.
-        let mem_batch = self.memtable_scan(symbol_id, ts_start, ts_end);
-
-        seg_iter.chain(mem_batch.into_iter().map(Ok))
-    }
-
-    /// Like `scan`, but segment blocks come back undecoded, so the caller
-    /// decodes only the columns it needs.
-    ///
-    /// Yields the same blocks in the same order as `scan` (segments in
-    /// order, zone-map pruned), then the memtable's batches last. A block is
-    /// read only when the caller asks for the next item, so one decompressed
-    /// block at a time is in memory, not a whole segment's worth. (The
-    /// memtable rows are copied out up front, as in `scan`.)
-    pub fn scan_blocks(
-        &self,
-        symbol_id: SymbolId,
-        ts_start: i64,
-        ts_end: i64,
-    ) -> impl Iterator<Item = Result<ScanChunk, Error>> + '_ {
         self.scan_units(symbol_id, ts_start, ts_end)
             .into_iter()
-            .map(ScanUnit::read)
+            .flat_map(move |unit| {
+                let batches = match unit.batches() {
+                    Ok(batches) => batches,
+                    Err(e) => return vec![Err(e)],
+                };
+                batches
+                    .into_iter()
+                    .filter_map(|batch| trim(batch, ts_start, ts_end))
+                    .map(Ok)
+                    .collect()
+            })
     }
 
-    /// The work list behind `scan_blocks`, without reading any block: every
-    /// segment block `scan_blocks` would read, in the same order, then the
-    /// memtable's batches (copied out here, on the calling thread).
+    /// The work list of a scan, without reading any block: every block that
+    /// can hold a row in range (by its zone map) and the memtable's rows in
+    /// range (copied out here, on the calling thread).
     ///
-    /// Each unit can be read and aggregated on its own, so a query can spread
-    /// the units over several threads and combine the results in this order.
+    /// The units are in time order and no trade is in two of them, so a query
+    /// can read and aggregate each one on its own, on any thread, and combine
+    /// the results in this order. Units that would break that promise, because
+    /// two segments or a segment and the memtable cover the same time, come
+    /// grouped as one `ScanUnit::Overlap`.
     pub fn scan_units(&self, symbol_id: SymbolId, ts_start: i64, ts_end: i64) -> Vec<ScanUnit<'_>> {
         let mut units: Vec<ScanUnit<'_>> = Vec::new();
         for seg in &self.open_segments {
@@ -416,7 +543,7 @@ impl Engine {
         }
         let batches = self.memtable_scan(symbol_id, ts_start, ts_end);
         units.extend(batches.into_iter().map(ScanUnit::Batch));
-        units
+        group_overlaps(units)
     }
 
     /// Scans all trades for a symbol from the memtable (snapshot — reads current state).
@@ -436,16 +563,21 @@ impl Engine {
         }
 
         trades.sort_unstable_by_key(|t| (t.ts, t.trade_id));
+        // The same trade can be here twice, e.g. after Raft re-applied its log.
+        trades.dedup_by_key(|t| (t.ts, t.trade_id));
 
-        // Convert to ColumnBatch chunks of ≤ 4096 rows (the query layer batch size).
+        // Convert to ColumnBatch chunks of ≤ 4096 rows (the query layer batch
+        // size). A batch has one price exponent, so "100.5" and "100.25"
+        // cannot share one as they are.
         const BATCH_SIZE: usize = 4096;
         trades
-            .chunks(BATCH_SIZE)
+            .chunk_by(|a, b| a.price.exponent == b.price.exponent)
+            .flat_map(|run| run.chunks(BATCH_SIZE))
             .map(|chunk| ColumnBatch {
                 symbol_id,
                 ts: chunk.iter().map(|t| t.ts).collect(),
                 price_mantissa: chunk.iter().map(|t| t.price.mantissa).collect(),
-                exponent: chunk.first().map(|t| t.price.exponent).unwrap_or(0),
+                exponent: chunk[0].price.exponent,
                 size: chunk.iter().map(|t| t.size).collect(),
                 side: chunk.iter().map(|t| t.side.as_u8()).collect(),
                 trade_id: chunk.iter().map(|t| t.trade_id).collect(),
@@ -471,8 +603,8 @@ impl Engine {
 
     /// Triggers compaction for `date` if the segment count exceeds the threshold.
     ///
-    /// Called automatically after each flush.  Can also be called manually
-    /// (e.g., from the CLI admin command).
+    /// Not called by `flush`: compaction runs only when asked for, through the
+    /// CLI's compact command or `POST /admin/compact`.
     pub fn maybe_compact(&mut self, date: &str) -> Result<bool, Error> {
         let ran = crate::compaction::maybe_compact(
             &self.data_dir,
@@ -704,9 +836,9 @@ mod tests {
     }
 
     #[test]
-    fn scan_blocks_matches_scan() {
-        // Two segments plus memtable rows. Decoding every chunk of
-        // scan_blocks must give exactly scan's batches, in the same order.
+    fn scan_matches_units_cut_to_the_range() {
+        // Two segments plus memtable rows, in time order: no unit overlaps
+        // another, and scan gives the units' rows that are in the range.
         let dir = TempDir::new();
         let mut e = open_engine(&dir);
         let sym = e.intern_symbol("BLK").unwrap();
@@ -732,25 +864,19 @@ mod tests {
             (0, 1),
         ];
         for (start, end) in ranges {
-            let expected: Vec<ColumnBatch> =
-                e.scan(sym, start, end).collect::<Result<_, _>>().unwrap();
-            let got: Vec<ColumnBatch> = e
-                .scan_blocks(sym, start, end)
-                .map(|chunk| match chunk.unwrap() {
-                    ScanChunk::Block(block) => block.decode_all().unwrap(),
-                    ScanChunk::Batch(batch) => batch,
-                })
+            let units = e.scan_units(sym, start, end);
+            assert!(!units.iter().any(|u| matches!(u, ScanUnit::Overlap(_))));
+            let want: Vec<ColumnBatch> = units
+                .iter()
+                .flat_map(|unit| unit.batches().unwrap())
+                .filter_map(|batch| trim(batch, start, end))
                 .collect();
-            assert_eq!(got.len(), expected.len());
-            for (g, x) in got.iter().zip(&expected) {
-                assert_eq!(g.symbol_id, x.symbol_id);
-                assert_eq!(g.ts, x.ts);
-                assert_eq!(g.price_mantissa, x.price_mantissa);
-                assert_eq!(g.exponent, x.exponent);
-                assert_eq!(g.size, x.size);
-                assert_eq!(g.side, x.side);
-                assert_eq!(g.trade_id, x.trade_id);
-            }
+            let got: Vec<ColumnBatch> = e.scan(sym, start, end).collect::<Result<_, _>>().unwrap();
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
+
+            let ids: Vec<u64> = got.iter().flat_map(|b| b.trade_id.clone()).collect();
+            let in_range = trades.iter().filter(|t| t.ts >= start && t.ts <= end);
+            assert_eq!(ids, in_range.map(|t| t.trade_id).collect::<Vec<_>>());
         }
     }
 
@@ -786,5 +912,37 @@ mod tests {
 
         let expected: Vec<i64> = trades.iter().map(|t| t.ts).collect();
         assert_eq!(scanned, expected);
+    }
+
+    /// Which rows end up merged. Letters are segments, `m` is the memtable.
+    #[test]
+    fn only_units_that_touch_another_source_are_grouped() {
+        let dir = TempDir::new();
+        let mut e = open_engine(&dir);
+        let sym = e.intern_symbol("G").unwrap();
+        let mut segment = |ids: &[i64], flush: bool| {
+            let trades: Vec<Trade> = ids.iter().map(|&i| make_trade(sym, i, i as u64)).collect();
+            e.ingest(&trades).unwrap();
+            if flush {
+                e.flush().unwrap();
+            }
+        };
+        segment(&[10, 20], true); // a
+        segment(&[0, 5], true); // b, before a
+        segment(&[20, 30], true); // c, shares an instant (and a trade) with a
+        segment(&[40, 50], true); // d
+        segment(&[60, 61], false); // m
+
+        let units = e.scan_units(sym, i64::MIN, i64::MAX);
+        let spans: Vec<(i64, i64)> = units.iter().map(|u| u.ts_span()).collect();
+        assert_eq!(spans, [(0, 5), (10, 30), (40, 50), (60, 61)]);
+        let grouped: Vec<bool> = units
+            .iter()
+            .map(|u| matches!(u, ScanUnit::Overlap(_)))
+            .collect();
+        assert_eq!(grouped, [false, true, false, false]);
+
+        let ts: Vec<i64> = e.scan(sym, 10, 30).flat_map(|b| b.unwrap().ts).collect();
+        assert_eq!(ts, [10, 20, 30]);
     }
 }

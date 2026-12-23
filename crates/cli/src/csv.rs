@@ -11,8 +11,13 @@
 ///   0  agg_trade_id   u64
 ///   1  price          decimal string (e.g., "50000.12")
 ///   4  last_trade_id  u64  (used as our trade_id for dedup)
-///   5  transact_time  u64  milliseconds since epoch
+///   5  transact_time  u64  milliseconds or microseconds since epoch
 ///   6  is_buyer_maker bool ("true" = sell-aggressor, "false" = buy-aggressor)
+///   7  is_best_match  bool (spot files only; ignored)
+///
+/// Binance's spot files switched from milliseconds to microseconds with the
+/// data of 2025-01-01, without a header or a marker in the file. The two are
+/// told apart by size (see `timestamp_ns`).
 ///
 /// # How it is fast
 ///
@@ -324,19 +329,20 @@ fn parse_line_fast(bytes: &[u8], symbol_id: SymbolId) -> Option<(Trade, usize)> 
         expect_comma(bytes, &mut pos)?;
     }
 
-    // Field 5: transact_time (milliseconds → nanoseconds), capped as in
-    // `parse_line`.
-    let ts_ms = fast_u64(bytes, &mut pos)?;
-    let ts = (ts_ms.min(i64::MAX as u64 / 1_000_000)) as i64 * 1_000_000;
+    // Field 5: transact_time
+    let ts = timestamp_ns(fast_u64(bytes, &mut pos)?)?;
 
-    // Field 6: is_buyer_maker, the rest of the line. A comma here means an
-    // eighth field, which `parse_line` handles.
+    // Field 6: is_buyer_maker, up to the end of the line or to an eighth
+    // field, which is skipped. A ninth field is an error: `parse_line` reports it.
     let rest = &bytes[pos..];
-    let (field, line_len) = match rest.iter().position(|&b| b == b',' || b == b'\n') {
-        Some(i) if rest[i] == b',' => return None,
-        Some(i) => (&rest[..i], pos + i + 1),
-        None => (rest, bytes.len()),
-    };
+    let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let line_len = (pos + end + 1).min(bytes.len());
+    let mut fields = rest[..end].splitn(3, |&b| b == b',');
+    let field = fields.next()?;
+    fields.next();
+    if fields.next().is_some() {
+        return None;
+    }
     let field = field.strip_suffix(b"\r").unwrap_or(field);
     let side = match field {
         b"true" | b"True" | b"TRUE" => Side::Sell,
@@ -395,6 +401,18 @@ fn expect_comma(bytes: &[u8], pos: &mut usize) -> Option<()> {
     Some(())
 }
 
+/// Converts a `transact_time` to nanoseconds since epoch.
+///
+/// Every time an i64 of nanoseconds can hold (up to the year 2262) is at most
+/// 9.2e12 as milliseconds, so a larger number is taken as microseconds. A
+/// microsecond value is that small only until April 1970. `None` if the
+/// number is too large for microseconds as well.
+fn timestamp_ns(raw: u64) -> Option<i64> {
+    let raw = i64::try_from(raw).ok()?;
+    raw.checked_mul(1_000_000)
+        .or_else(|| raw.checked_mul(1_000))
+}
+
 /// Parses a single CSV line into a `Trade`.
 ///
 /// Uses manual field splitting on commas — avoids any heap allocation per line.
@@ -441,11 +459,9 @@ fn parse_line(bytes: &[u8], symbol_id: SymbolId) -> Result<Trade, IngestError> {
     // Field 2: qty (decimal string — store as fixed-point u64 with exponent -8)
     let size = parse_qty(field(2))?;
 
-    // Field 5: transact_time (milliseconds → nanoseconds)
-    let ts_ms = parse_u64(field(5))?;
-    // Cap ts_ms to avoid overflow when converting ms → ns.
-    // Real Binance timestamps fit easily; only synthetic test data triggers this.
-    let ts = (ts_ms.min(i64::MAX as u64 / 1_000_000)) as i64 * 1_000_000;
+    // Field 5: transact_time
+    let ts = timestamp_ns(parse_u64(field(5))?)
+        .ok_or_else(|| IngestError::ParseError("timestamp out of range".into()))?;
 
     // Field 6: is_buyer_maker ("true" = sell aggressor, "false" = buy aggressor)
     let side = match field(6) {
@@ -495,7 +511,9 @@ fn parse_price(bytes: &[u8]) -> Result<Decimal64, IngestError> {
             let frac_part = parse_u64(frac)?;
 
             // Scale int_part by 10^frac.len() then add frac_part.
-            let scale = 10i64.pow(frac.len() as u32);
+            let scale = 10i64
+                .checked_pow(frac.len() as u32)
+                .ok_or_else(|| IngestError::ParseError("price has too many decimals".into()))?;
             let mantissa = int_part
                 .checked_mul(scale)
                 .and_then(|v| v.checked_add(frac_part as i64))
@@ -641,6 +659,37 @@ mod tests {
         let line = b"999,29000.00,1.5,1,2,1700000000000,true";
         let t = parse_line(line, 2).unwrap();
         assert_eq!(t.side, Side::Sell);
+    }
+
+    #[test]
+    fn todays_spot_files_have_microseconds_and_an_eighth_field() {
+        // The first two lines of BTCUSDT-aggTrades-2026-12-15.csv.
+        let csv = b"4167351593,45740.22000000,0.09188000,7029543269,7029543285,1797292800155111,True,True\n\
+                    4167351594,45740.15000000,0.00023000,7029543286,7029543287,1797292800156612,True,True\n";
+        let mut all: Vec<Trade> = Vec::new();
+        parse_binance_csv(&csv[..], 1, |batch| {
+            all.extend_from_slice(batch);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(all[0].ts, 1_797_292_800_155_111_000);
+        assert_eq!(all[1].ts, 1_797_292_800_156_612_000);
+        assert_eq!(all[0].size, 9_188_000);
+        assert!(parse_line_fast(csv, 1).is_some(), "takes the fast path");
+    }
+
+    #[test]
+    fn impossible_timestamps_and_prices_are_errors() {
+        for line in [
+            "1,100.0,1.0,1,1,99999999999999999,true",
+            "1,0.1234567890123456789012,1.0,1,1,1700000000000,true",
+        ] {
+            let result = parse_binance_csv(line.as_bytes(), 1, |_| Ok(()));
+            assert!(
+                matches!(result, Err(IngestError::ParseError(_))),
+                "{line}: {result:?}"
+            );
+        }
     }
 
     #[test]
@@ -1214,7 +1263,8 @@ mod tests {
             &b"1,43250.99,0.025,1,1,1705276801031,true"[..],
             b"2,43251.00,0.265,2,2,1705276801994,false",
             b"3,0.00001,12.12345678,3,3,1705276802947,False",
-            b"4,123456789.123456789,9999999999.1,4,4,9999999999999999999,maybe",
+            b"4,123456789.123456789,9999999999.1,4,4,1797292800155111,maybe",
+            b"5,45740.22000000,0.09188000,5,5,1797292800155111,True,True",
         ] {
             let (trade, len) = parse_line_fast(line, 3).expect("fast path");
             assert_eq!(len, line.len());
@@ -1226,7 +1276,8 @@ mod tests {
             b"-1,1,1,1,1,1,true",
             b"1,-1,1,1,1,1,true",
             b"1,1.,1,1,1,1,true",
-            b"1,1,1,1,1,1,true,extra",
+            b"1,1,1,1,1,1,true,extra,extra",
+            b"1,1,1,1,1,9999999999999999999,true",
             b"1,1,1,1,1,1",
             b"1,1234567890.123456789,1,1,1,1,true",
             b"1,1,12345678901,1,1,1,true",
@@ -1236,7 +1287,8 @@ mod tests {
         }
     }
 
-    // ── Reference: today's parser before the windowed rewrite, verbatim ──────
+    // ── Reference: the parser before the windowed rewrite ────────────────────
+    // (with the same timestamp units and overflow checks as today's)
 
     mod reference {
         use std::io::{BufReader, Read};
@@ -1361,11 +1413,16 @@ mod tests {
             // Field 2: qty (decimal string — store as fixed-point u64 with exponent -8)
             let size = parse_qty(field(2))?;
 
-            // Field 5: transact_time (milliseconds → nanoseconds)
-            let ts_ms = parse_u64(field(5))?;
-            // Cap ts_ms to avoid overflow when converting ms → ns.
-            // Real Binance timestamps fit easily; only synthetic test data triggers this.
-            let ts = (ts_ms.min(i64::MAX as u64 / 1_000_000)) as i64 * 1_000_000;
+            // Field 5: transact_time (milliseconds, or microseconds when
+            // that would not fit)
+            let raw = parse_u64(field(5))?;
+            let ts = if raw <= 9_223_372_036_854 {
+                raw as i64 * 1_000_000
+            } else if raw <= 9_223_372_036_854_775 {
+                raw as i64 * 1_000
+            } else {
+                return Err(IngestError::ParseError("timestamp out of range".into()));
+            };
 
             // Field 6: is_buyer_maker ("true" = sell aggressor, "false" = buy aggressor)
             let side = match field(6) {
@@ -1415,7 +1472,9 @@ mod tests {
                     let frac_part = parse_u64(frac)?;
 
                     // Scale int_part by 10^frac.len() then add frac_part.
-                    let scale = 10i64.pow(frac.len() as u32);
+                    let scale = 10i64.checked_pow(frac.len() as u32).ok_or_else(|| {
+                        IngestError::ParseError("price has too many decimals".into())
+                    })?;
                     let mantissa = int_part
                         .checked_mul(scale)
                         .and_then(|v| v.checked_add(frac_part as i64))

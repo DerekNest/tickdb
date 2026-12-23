@@ -81,13 +81,13 @@ Segments are write-once: once atomically renamed into place, they are never modi
 On restart, the engine:
 1. Loads MANIFEST — lists all segments that completed their atomic rename.
 2. Replays the WAL — recovers all batches for which `ingest()` returned `Ok(())` under `EveryWrite`.
-3. Inserts WAL batches into a fresh memtable — `dedup_by_key(trade_id)` handles the case where a batch appears in both the WAL and an already-flushed segment.
+3. Inserts WAL batches into a fresh memtable. A batch can now be in both the memtable and an already-flushed segment. Nothing removes the second copy on disk until a compaction, so queries do: where the time ranges of blocks or of the memtable overlap, `Engine::scan_units` returns them as one unit, merged in `(ts, trade_id)` order with each trade once. Blocks that overlap nothing, the usual case, skip the merge. (Until December 22, 2026 only the memtable was deduplicated and such trades were counted twice.)
 
 The only case where data loss is correct behaviour: batches where `ingest()` had not yet returned (in-flight writes at kill time). These were never acked to the caller.
 
 ### Compaction (Phase 1.5 — milestone 4)
 
-Size-tiered: when a date partition exceeds 8 segments, a background task performs a k-way merge (by symbol, ts, trade_id) into a single generation-N+1 segment. Old segments are removed from the manifest, then physically deleted. Readers holding `Arc<MmapSegment>` continue reading safely — the OS keeps the inode alive until the last Arc drops.
+Size-tiered: `Engine::maybe_compact` (`POST /admin/compact`, not automatic), when a date partition exceeds 8 segments, performs a k-way merge (by symbol, ts, trade_id) into a single generation-N+1 segment. Old segments are removed from the manifest, then physically deleted. Readers holding `Arc<MmapSegment>` continue reading safely — the OS keeps the inode alive until the last Arc drops.
 
 ---
 
@@ -215,7 +215,8 @@ State-machine-safety checking required a real fix along the way: `RaftNode`
 correctly treats `last_applied` as volatile (never persisted), so a
 restarted node legitimately *re-emits* `ApplyCommitted` for entries it
 already applied before crashing — expected at-least-once delivery, since
-the real storage engine's ingest path is idempotent via trade_id dedup.
+the real storage engine returns every `(ts, trade_id)` once, however often
+it was ingested.
 The simulation's first-draft safety check compared applied sequences by
 raw position and flagged this redelivery as a false divergence; it was
 rewritten to compare by each entry's log *index* instead, which correctly
@@ -237,7 +238,24 @@ up to the state machine, which never knows chunking happened.
 The HTTP layer (`crates/server/src/raft_runtime.rs`) wires `POST /ingest`
 to `RaftHandle::propose` when running in multi-node mode: a follower
 returns `409 Conflict` with a `leader_hint`, a leader's accepted proposal
-resolves once it commits. Verified against a genuine 3-process cluster
+resolves once it commits. If the leader loses leadership first and another
+leader's entry takes that place in the log, the client gets `409` as well
+and can send the write again. (Until December 22, 2026 a pending write was
+matched to the log by index only, so in that case the client was told the
+write had committed when it was lost. The simulator could not find this: it
+drives `RaftNode`, and the mistake was in the server code around it. A
+Docker test that compared the nodes' data with what was sent did.)
+
+CI runs `bench/chaos_demo.sh` on every pull request: it starts three
+containers, writes, kills the leader's container, restarts it, and compares
+the trades, VWAP and bars of all three nodes with the data that was sent.
+
+Known limit: the server does not call `compact_log`, and it rewrites the
+whole log on every change, so a replicated cluster slows down as it takes in
+data. On a busy laptop the leader began missing heartbeats at about 40,000
+trades. Single-node mode has no Raft log and is not affected.
+
+Verified against a genuine 3-process cluster
 (not just the simulator) over real TCP sockets on localhost: election
 completes, a `POST /ingest` on the leader replicates and lands in every
 node's independent storage engine, and a follower correctly redirects.

@@ -37,6 +37,10 @@ use crate::{varint, Error};
 
 const FLAG_FALLBACK: u8 = 0x01;
 
+/// The exponent of every mantissa the fallback path decodes to (8 decimal
+/// places). The header's exponent byte is 0 there and means nothing.
+const FALLBACK_EXPONENT: i8 = -8;
+
 /// A price value stored as fixed-point decimal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Decimal64 {
@@ -64,6 +68,26 @@ pub fn encode(prices: &[Decimal64], buf: &mut Vec<u8>) {
         Some(mantissas) => encode_delta_path(&mantissas, min_exp, buf),
         None => encode_fallback_path(prices, buf),
     }
+}
+
+/// The exponent that goes with the mantissas of an encoded price column:
+/// the price of a row is `mantissa * 10^exponent`. 0 for an empty column.
+pub fn column_exponent(src: &[u8]) -> i8 {
+    match src {
+        [flags, ..] if flags & FLAG_FALLBACK != 0 => FALLBACK_EXPONENT,
+        [_, exponent, ..] => *exponent as i8,
+        _ => 0,
+    }
+}
+
+/// True if `encode` can store these prices exactly, on the delta path.
+/// Otherwise the prices are too far apart to share one exponent in an i64,
+/// and `encode` would fall back to rounded f64s.
+pub fn fits_one_exponent(prices: impl Iterator<Item = Decimal64> + Clone) -> bool {
+    let min_exp = prices.clone().map(|p| p.exponent).fold(i8::MAX, i8::min);
+    // The usual case, one exponent for all, needs no multiplication.
+    let mut prices = prices.filter(|p| p.exponent != min_exp);
+    prices.all(|p| rescale(p, min_exp).is_some())
 }
 
 /// Decodes exactly `n_rows` prices from `src`.
@@ -151,15 +175,18 @@ fn check_header(src: &[u8], n_rows: usize) -> Result<Header, Error> {
 ///
 /// Returns `None` if any rescale would overflow `i64`.
 fn try_rescale(prices: &[Decimal64], min_exp: i8) -> Option<Vec<i64>> {
-    let mut out = Vec::with_capacity(prices.len());
-    for p in prices {
-        // scale_shift ≥ 0 because min_exp ≤ p.exponent.
-        let scale_shift = (p.exponent - min_exp) as u32;
-        let scale = 10i64.checked_pow(scale_shift)?;
-        let scaled = p.mantissa.checked_mul(scale)?;
-        out.push(scaled);
+    prices.iter().map(|&p| rescale(p, min_exp)).collect()
+}
+
+/// `p`'s mantissa at exponent `min_exp` (which must be ≤ `p.exponent`), or
+/// `None` if it does not fit an `i64`.
+pub(crate) fn rescale(p: Decimal64, min_exp: i8) -> Option<i64> {
+    if p.exponent == min_exp {
+        return Some(p.mantissa);
     }
-    Some(out)
+    // Widened: exponents 127 and -128 are 255 apart, more than an i8 holds.
+    let shift = (p.exponent as i32 - min_exp as i32) as u32;
+    p.mantissa.checked_mul(10i64.checked_pow(shift)?)
 }
 
 fn encode_delta_path(mantissas: &[i64], exponent: i8, buf: &mut Vec<u8>) {
@@ -235,22 +262,20 @@ fn encode_fallback_path(prices: &[Decimal64], buf: &mut Vec<u8>) {
 }
 
 fn decode_fallback_path(src: &[u8], n_rows: usize) -> Result<Vec<Decimal64>, Error> {
-    // Fallback path loses the exact exponent; we normalize all values to
-    // exponent = 0 with the f64 value rounded to 8 significant decimal digits.
-    // This is a lossy representation — callers should avoid triggering the
-    // fallback by ensuring mantissas don't overflow at encode time.
+    // The fallback path loses the exact mantissa: every value comes back
+    // rounded to 8 decimal places, and one past about 9.2e10 is cut off there.
+    // `SegmentWriter` never writes it any more (it splits the block instead,
+    // see `fits_one_exponent`); this is for files written before that.
     let s = &src[2..10];
     let first_bits = i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as u64;
     let first_f64 = f64::from_bits(first_bits);
 
-    // Use exponent = -8 as a canonical representation (8 decimal places).
-    const CANONICAL_EXP: i8 = -8;
-    let scale = 10i64.pow(8);
+    let scale = 10i64.pow(8); // matches FALLBACK_EXPONENT
 
     let f64_to_decimal = |f: f64| -> Decimal64 {
         Decimal64 {
             mantissa: (f * scale as f64).round() as i64,
-            exponent: CANONICAL_EXP,
+            exponent: FALLBACK_EXPONENT,
         }
     };
 
@@ -346,9 +371,38 @@ mod tests {
         let _ = decode(b"\x00\xfe\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80", 4);
     }
 
+    #[test]
+    fn exponents_far_apart_do_not_overflow() {
+        // 127 - (-128) does not fit an i8.
+        let prices = [d(1, i8::MAX), d(1, i8::MIN)];
+        assert!(!fits_one_exponent(prices.iter().copied()));
+        encode(&prices, &mut Vec::new());
+    }
+
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn prop_mantissas_and_column_exponent_give_the_price(
+            mantissas in proptest::collection::vec(-1_000_000_000_000i64..1_000_000_000_000, 1..60),
+            exponents in proptest::collection::vec(-8i8..=0, 1..60),
+        ) {
+            let prices: Vec<Decimal64> = mantissas.iter().zip(exponents.iter().cycle())
+                .map(|(&mantissa, &exponent)| Decimal64 { mantissa, exponent })
+                .collect();
+            let mut buf = Vec::new();
+            encode(&prices, &mut buf);
+            let scale = 10f64.powi(column_exponent(&buf) as i32);
+            for (p, m) in prices.iter().zip(decode_mantissas(&buf, prices.len()).unwrap()) {
+                let want = p.mantissa as f64 * 10f64.powi(p.exponent as i32);
+                let got = m as f64 * scale;
+                if want.abs() > 9.2e10 && !fits_one_exponent(prices.iter().copied()) {
+                    continue; // the fallback path cannot hold it
+                }
+                prop_assert!((want - got).abs() <= 1e-9 * want.abs().max(1.0), "{want} vs {got}");
+            }
+        }
+
         #[test]
         fn prop_same_exponent_roundtrip(
             mantissas in proptest::collection::vec(-1_000_000_000i64..1_000_000_000, 1..256),

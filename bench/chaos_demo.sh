@@ -5,29 +5,25 @@
 # What it does:
 #   1. Brings up the 3-node cluster via docker-compose.
 #   2. Waits for a leader to be elected.
-#   3. Ingests a batch of synthetic trades through the leader.
+#   3. Ingests a batch of synthetic trades through the leader, flushes it to
+#      a segment on every node, then ingests a second batch that stays in the
+#      memtable and WAL.
 #   4. Kills the leader's container outright (docker kill, not a graceful
 #      stop — this is meant to simulate a real crash, not a clean shutdown).
 #   5. Times how long until a new leader is elected among the survivors.
 #   6. Confirms every trade acknowledged before the kill is still readable
 #      from a survivor (zero acked-write loss).
 #   7. Restarts the killed node and confirms it rejoins and catches up.
+#   8. Compares VWAP, OHLCV bars and the trade list of all three nodes with
+#      each other and with the trades that were sent. The restarted node
+#      applies the whole Raft log again on top of what it recovered from its
+#      segments and WAL, so this is where a trade counted twice shows up.
 #
-# NOTE on verification: every piece of logic in this script — the
-# /raft/status polling, the jq parsing, posting a large ingest body via
-# `-d @file` (a plain `-d "$var"` blows past the OS argument-length limit
-# at a few thousand trades — caught by testing this for real), the
-# find-leader / kill / re-elect / verify-no-data-loss / restart-and-catch-up
-# sequence — has been run and confirmed working against a REAL 3-process
-# tickdb-server cluster on real TCP sockets (just not inside Docker, since
-# Docker wasn't available in the environment that wrote this). A live run
-# of that sequence: leader killed with SIGKILL, new leader elected among
-# the two survivors in 300ms, both survivors' data byte-for-byte identical
-# to their pre-kill state. The Docker Compose layer (build, networking,
-# container lifecycle) has since been brought up as a clean 3-node cluster
-# (Nov 2026).
+# CI runs this script on every pull request (job "chaos" in
+# .github/workflows/ci.yml).
 #
-# Requires: docker, docker compose (v2 CLI), curl, jq, python3.
+# Requires: bash 4+, docker, docker compose (v2 CLI), curl, jq, python3
+# with pyarrow (to read the Arrow responses).
 #
 # Usage:
 #   ./bench/chaos_demo.sh
@@ -63,47 +59,45 @@ find_leader_port() {
     return 1
 }
 
-if date +%s%3n 2>/dev/null | grep -qE '^[0-9]+$'; then
-    date_cmd() { date +%s%3n; }
-else
-    date_cmd() { gdate +%s%3n; }
-fi
+# Milliseconds since the epoch. BSD date (macOS) has no %N, so ask python.
+now_ms() { python3 -c 'import time; print(time.time_ns() // 1_000_000)'; }
 
 # Blocks until some node reports itself as leader, up to $1 seconds.
 # Prints the elapsed time in milliseconds and the winning port.
 wait_for_leader() {
     local timeout_s="$1"
     local start_ms
-    start_ms=$(gdate +%s%3N)
+    start_ms=$(now_ms)
     local deadline=$((start_ms + timeout_s * 1000))
 
     while true; do
         if port=$(find_leader_port); then
-            local now_ms
-            now_ms=$(gdate +%s%3N)
-            echo "$((now_ms - start_ms)) $port"
+            local now
+            now=$(now_ms)
+            echo "$((now - start_ms)) $port"
             return 0
         fi
-        now_ms=$(gdate +%s%3N)
-        if [ "$now_ms" -ge "$deadline" ]; then
+        now=$(now_ms)
+        if [ "$now" -ge "$deadline" ]; then
             return 1
         fi
         sleep 0.05
     done
 }
 
-# Generates $1 synthetic trades as a JSON ingest body (tight random walk,
-# matching bench/gen_synthetic.py's price model).
+# Generates trades $1 (inclusive) to $2 (exclusive) of a fixed synthetic
+# series as a JSON ingest body (tight random walk, matching
+# bench/gen_synthetic.py's price model).
 gen_ingest_body() {
-    python3 - "$1" <<'PYEOF'
+    python3 - "$1" "$2" <<'PYEOF'
 import json, random, sys
 
-n = int(sys.argv[1])
+first, end = int(sys.argv[1]), int(sys.argv[2])
 rng = random.Random(42)
 base_ts = 1_700_000_000_000_000_000
 price = 5_000_000
 trades = []
-for i in range(n):
+for i in range(end):
     price += rng.choice([-1, 0, 0, 1])
     trades.append({
         "ts": base_ts + i * 1_000_000,
@@ -114,7 +108,7 @@ for i in range(n):
         "trade_id": i,
     })
 
-print(json.dumps({"symbol": "BTCUSDT", "trades": trades}))
+print(json.dumps({"symbol": "BTCUSDT", "trades": trades[first:]}))
 PYEOF
 }
 
@@ -153,18 +147,40 @@ elapsed_ms=$(echo "$result" | awk '{print $1}')
 leader_port=$(echo "$result" | awk '{print $2}')
 log "initial leader on port $leader_port after ${elapsed_ms}ms"
 
+work_dir=$(mktemp -d)
+trap 'rm -rf "$work_dir"' EXIT
+
+# Bodies go through a file: a few thousand trades exceed the OS argument
+# length limit as a literal `-d "$body"`.
+ingest() {
+    gen_ingest_body "$1" "$2" > "$work_dir/$1.json"
+    local resp index
+    # A write can be refused because leadership moved. Sending it again is
+    # safe (trades are deduplicated by timestamp and trade_id), so do what a
+    # client should: find the leader and retry.
+    for _ in $(seq 20); do
+        leader_port=$(find_leader_port) || { sleep 0.2; continue; }
+        resp=$(curl -s --max-time 30 -X POST "http://127.0.0.1:${leader_port}/ingest" \
+            -H "Content-Type: application/json" -d "@$work_dir/$1.json" || true)
+        index=$(echo "$resp" | jq -r '.committed_index // empty' 2>/dev/null || true)
+        if [ -n "$index" ]; then
+            log "trades $1 to $2 committed at index $index"
+            return 0
+        fi
+        log "  refused, retrying: $resp"
+        sleep 0.2
+    done
+    fail "trades $1 to $2 were never accepted"
+}
+
 log "ingesting $N_TRADES synthetic trades through the leader..."
-body_file=$(mktemp)
-trap 'rm -f "$body_file"' EXIT
-gen_ingest_body "$N_TRADES" > "$body_file"
-# Piped through a temp file rather than a shell variable: a few thousand
-# trades easily exceeds the OS argument-length limit if passed as a
-# literal `-d "$body"` argument — `-d @file` streams it instead.
-ingest_resp=$(curl -s --max-time 30 -X POST "http://127.0.0.1:${leader_port}/ingest" \
-    -H "Content-Type: application/json" -d "@${body_file}")
-committed_index=$(echo "$ingest_resp" | jq -r '.committed_index // empty')
-[ -n "$committed_index" ] || fail "ingest did not return a committed_index: $ingest_resp"
-log "ingest committed at index $committed_index"
+ingest 0 $((N_TRADES / 2))
+sleep 2
+log "flushing them to a segment on every node..."
+for p in "${PORTS[@]}"; do
+    curl -sf --max-time 10 -X POST "http://127.0.0.1:$p/admin/flush" >/dev/null || fail "flush failed on $p"
+done
+ingest $((N_TRADES / 2)) "$N_TRADES"
 
 log "waiting 2s for replication to settle..."
 sleep 2
@@ -174,6 +190,7 @@ for p in "${PORTS[@]}"; do
     log "  node on $p: trades_response_bytes=$size"
 done
 
+leader_port=$(find_leader_port) || fail "no leader before the kill"
 # Identify which docker-compose service is currently the leader, so we can
 # kill the right container.
 leader_node_id=$(curl -s "http://127.0.0.1:${leader_port}/raft/status" | jq -r '.node_id')
@@ -189,14 +206,14 @@ for p in "${PORTS[@]}"; do
 done
 
 log "killing $leader_service (docker kill — simulating a hard crash)..."
-kill_start_ms=$(gdate +%s%3N)
+kill_start_ms=$(now_ms)
 $COMPOSE kill "$leader_service"
 
 log "waiting for re-election among the survivors..."
 result=$(wait_for_leader 15) || fail "no new leader elected within 15s of killing $leader_service"
 reelect_elapsed_ms=$(echo "$result" | awk '{print $1}')
 new_leader_port=$(echo "$result" | awk '{print $2}')
-kill_to_leader_ms=$(( $(gdate +%s%3N) - kill_start_ms ))
+kill_to_leader_ms=$(( $(now_ms) - kill_start_ms ))
 
 log "new leader on port $new_leader_port"
 log "re-election took ${kill_to_leader_ms}ms (target: <1000ms on a healthy local network;"
@@ -233,10 +250,65 @@ while [ "$(date +%s)" -lt "$rejoin_deadline" ]; do
     sleep 1
 done
 
-if [ "$recovered" -eq 1 ]; then
-    log "recovered node caught up successfully ($size bytes)"
-else
-    log "WARNING: recovered node did not catch up within 30s (has $size bytes) — inspect manually"
-fi
+[ "$recovered" -eq 1 ] || fail "restarted node did not catch up within 30s (has $size bytes)"
+log "restarted node caught up ($size bytes)"
+
+log "comparing every node's answers with the trades that were sent..."
+python3 - "$work_dir" "${PORTS[@]}" <<'PYEOF' || fail "nodes do not give the right answers"
+import glob, json, math, sys, urllib.request
+import pyarrow as pa
+
+work_dir, ports = sys.argv[1], sys.argv[2:]
+sent = [t for f in glob.glob(f"{work_dir}/*.json") for t in json.load(open(f))["trades"]]
+sent.sort(key=lambda t: (t["ts"], t["trade_id"]))
+volume = sum(t["size"] for t in sent)
+vwap = sum(t["price_mantissa"] * t["size"] for t in sent) / 100 / volume
+
+
+def get(port, path):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as r:
+        return r.read()
+
+
+def table(port, path):
+    return pa.ipc.open_stream(get(port, path)).read_all().to_pydict()
+
+
+bad = False
+
+
+def check(port, what, ok):
+    global bad
+    bad |= not ok
+    print(f"  node on {port}: {what} {'OK' if ok else 'WRONG'}")
+
+
+def close(a, b):  # sums of floats depend on the order of adding
+    return math.isclose(a, b, rel_tol=1e-9)
+
+
+reference = None
+for port in ports:
+    trades = table(port, "/query/trades?symbol=BTCUSDT")
+    check(port, f"{len(trades['ts'])} trades, {len(sent)} sent", [
+        trades["ts"], trades["price"], trades["size"], trades["trade_id"]
+    ] == [
+        [t["ts"] for t in sent], [t["price_mantissa"] * 10.0 ** -2 for t in sent],
+        [t["size"] for t in sent], [t["trade_id"] for t in sent]
+    ])
+
+    got = json.loads(get(port, "/query/vwap?symbol=BTCUSDT"))["vwap"]
+    check(port, f"vwap {got}, sent trades give {vwap}", got is not None and close(got, vwap))
+
+    bars = table(port, "/query/bars?symbol=BTCUSDT&interval_ns=1000000000")
+    check(port, f"{sum(bars['volume'])} volume in {len(bars['ts'])} bars, {volume} sent",
+          sum(bars["volume"]) == volume)
+    bar_vwaps = bars.pop("vwap")
+    if reference is None:
+        reference = bars, bar_vwaps
+    check(port, "bars match the first node's",
+          bars == reference[0] and all(map(close, bar_vwaps, reference[1])))
+sys.exit(bad)
+PYEOF
 
 log "chaos run complete. cluster is left running — 'docker compose down -v' to tear down."

@@ -5,17 +5,9 @@ use format::types::SymbolId;
 /// Yields `ColumnBatch`es for `(symbol_id, ts_start..=ts_end)`.
 /// Sources: all open segments (zone-map pruned) merged with the memtable.
 ///
-/// # Output ordering
-///
-/// Batches from segments are already sorted by (ts, trade_id) within each
-/// block.  The memtable batch is sorted on the fly inside `Engine::scan`.
-/// Because segments are written in ts-order and the memtable only contains
-/// data newer than the newest flushed segment (in the common case), the
-/// output is approximately ts-sorted across batches.
-///
-/// The OHLCV and as-of operators rely on ts-sorted input.  `SortedScan`
-/// wraps this scan with a merge-sort when strict ordering is required
-/// (e.g., when the query range straddles a flush boundary).
+/// The batches come in time order, hold only rows in the range, and hold
+/// every trade once, whatever segments it is in (see `Engine::scan_units`).
+/// The OHLCV and as-of operators rely on that.
 use storage::{ColumnBatch, Engine};
 
 /// A lazy iterator over `ColumnBatch`es from the engine.
@@ -37,42 +29,6 @@ impl<'e> Iterator for Scan<'e> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|r| r.map_err(Error::Storage))
     }
-}
-
-/// Range filter applied within a batch.
-///
-/// Chops batches that straddle `ts_start` or `ts_end` so callers see only
-/// rows strictly within the requested range.  Zone-map pruning at the block
-/// level already eliminates most batches; this handles the edge blocks.
-pub fn filter_range(batch: ColumnBatch, ts_start: i64, ts_end: i64) -> Option<ColumnBatch> {
-    if batch.ts.is_empty() {
-        return None;
-    }
-
-    // Find the subrange [lo, hi) within the batch that falls in [ts_start, ts_end].
-    // ts is sorted ascending within a batch.
-    let lo = batch.ts.partition_point(|&t| t < ts_start);
-    let hi = batch.ts.partition_point(|&t| t <= ts_end);
-
-    if lo >= hi {
-        return None;
-    }
-
-    if lo == 0 && hi == batch.ts.len() {
-        // Entire batch is within range — return as-is (no copy).
-        return Some(batch);
-    }
-
-    // Slice the batch to [lo, hi).
-    Some(ColumnBatch {
-        symbol_id: batch.symbol_id,
-        ts: batch.ts[lo..hi].to_vec(),
-        price_mantissa: batch.price_mantissa[lo..hi].to_vec(),
-        exponent: batch.exponent,
-        size: batch.size[lo..hi].to_vec(),
-        side: batch.side[lo..hi].to_vec(),
-        trade_id: batch.trade_id[lo..hi].to_vec(),
-    })
 }
 
 /// Collects all batches from a scan into a single flat vec of trades.

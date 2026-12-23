@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
 use format::types::Trade;
-use raft::{Effect, Entry, Event, HardState, LogIndex, Message, NodeId, RaftNode, Role};
+use raft::{Effect, Entry, Event, HardState, LogIndex, Message, NodeId, RaftNode, Role, Term};
 use storage::{Engine, FsyncPolicy};
 
 use crate::raft_transport::{self, PeerConnections};
@@ -104,15 +104,19 @@ impl StatusCell {
 pub enum ProposeOutcome {
     /// The entry committed at this log index — safe to consider durable.
     Committed { index: LogIndex },
-    /// This node isn't the leader; `leader_hint` names the last-known
-    /// leader, if any, for the HTTP layer to redirect to.
+    /// This node isn't the leader, or stopped being the leader before the
+    /// entry committed and lost it. `leader_hint` names the last-known
+    /// leader, if any, for the HTTP layer to redirect to. Sending the write
+    /// again is always safe: trades are deduplicated by `(ts, trade_id)`.
     NotLeader { leader_hint: Option<NodeId> },
 }
 
-/// A pending proposal awaiting commit confirmation, keyed by the log index
-/// it was assigned when accepted.
+/// A pending proposal awaiting commit confirmation. The log index alone does
+/// not identify its entry: if this node loses leadership, a new leader can
+/// put a different entry at that index. Index and term together do.
 struct PendingProposal {
     index: LogIndex,
+    term: Term,
     respond: oneshot::Sender<ProposeOutcome>,
 }
 
@@ -184,7 +188,7 @@ pub async fn spawn(
     let snapshot_path = config.raft_dir.join("snapshot.bin");
     tokio::fs::create_dir_all(&config.raft_dir).await?;
 
-    let (hs, snapshot_data) = load_persisted_state(&hardstate_path, &snapshot_path).await;
+    let (hs, snapshot_data) = load_persisted_state(&hardstate_path, &snapshot_path).await?;
 
     let peers: Vec<NodeId> = config.peer_addrs.keys().copied().collect();
     let seed = (config.node_id as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ 0xC0FFEE; // deterministic per-node, distinct across nodes
@@ -226,13 +230,26 @@ pub async fn spawn(
     Ok(handle)
 }
 
-async fn load_persisted_state(hardstate_path: &Path, snapshot_path: &Path) -> (HardState, Vec<u8>) {
-    let hs = match tokio::fs::read(hardstate_path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => HardState::default(),
+/// Reads what an earlier run persisted. A file that isn't there means a new
+/// node. Any other problem is an error: a node that started over with an
+/// empty log and no vote could vote twice in a term, or help elect a leader
+/// that is missing committed entries.
+async fn load_persisted_state(
+    hardstate_path: &Path,
+    snapshot_path: &Path,
+) -> std::io::Result<(HardState, Vec<u8>)> {
+    async fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        match tokio::fs::read(path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    let hs = match read(hardstate_path).await? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => HardState::default(),
     };
-    let snapshot_data = tokio::fs::read(snapshot_path).await.unwrap_or_default();
-    (hs, snapshot_data)
+    Ok((hs, read(snapshot_path).await?.unwrap_or_default()))
 }
 
 /// Atomically writes `bytes` to `path` (write-temp, fsync, rename — the
@@ -266,14 +283,10 @@ impl Driver {
         let mut ticker = tokio::time::interval(TICK_DURATION);
 
         loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let effects = self.node.step(Event::Tick, Instant::now());
-                    self.handle_effects(effects).await;
-                }
+            let effects = tokio::select! {
+                _ = ticker.tick() => self.node.step(Event::Tick, Instant::now()),
                 Some((from, msg)) = self.inbound_rx.recv() => {
-                    let effects = self.node.step(Event::Message { from, msg }, Instant::now());
-                    self.handle_effects(effects).await;
+                    self.node.step(Event::Message { from, msg }, Instant::now())
                 }
                 Some((payload, respond)) = self.propose_rx.recv() => {
                     let effects = self.node.step(Event::Propose(payload), Instant::now());
@@ -295,21 +308,27 @@ impl Driver {
                         None => {
                             // Accepted: the new entry is always the last one
                             // in the log (on_propose pushes exactly one).
-                            // NOTE: if this node loses leadership before the
-                            // entry commits (e.g. a higher-term leader
-                            // truncates it), `respond` is simply never
-                            // resolved and the caller's request eventually
-                            // times out at the HTTP layer — same "in doubt"
-                            // outcome any Raft-backed system has for writes
-                            // that were accepted but never confirmed.
                             if let Some(last) = self.node.log().last() {
-                                self.pending.push(PendingProposal { index: last.index, respond });
+                                self.pending.push(PendingProposal {
+                                    index: last.index,
+                                    term: last.term,
+                                    respond,
+                                });
                             }
                         }
                     }
-
-                    self.handle_effects(effects).await;
+                    effects
                 }
+            };
+
+            if let Err(e) = self.handle_effects(effects).await {
+                // Every message still to be sent assumes the state is on
+                // disk. To the other nodes, stopping looks like a crash,
+                // which Raft handles; carrying on could lose a committed
+                // write. Dropping `self` also answers waiting clients.
+                tracing::error!(err = %e, "cannot persist raft state, leaving the cluster");
+                self.status.update(Role::Follower, None);
+                return;
             }
 
             self.status
@@ -317,18 +336,16 @@ impl Driver {
         }
     }
 
-    async fn handle_effects(&mut self, effects: Vec<Effect>) {
+    /// Carries out `effects` in order. An error means Raft state could not be
+    /// persisted, and nothing after that point has been done.
+    async fn handle_effects(&mut self, effects: Vec<Effect>) -> std::io::Result<()> {
         for effect in effects {
             match effect {
                 Effect::Send(to, msg) => {
                     self.peer_connections.send_maybe_chunked(to, msg).await;
                 }
                 Effect::Persist(hs) => {
-                    if let Ok(bytes) = serde_json::to_vec(&hs) {
-                        if let Err(e) = write_atomic(&self.hardstate_path, &bytes).await {
-                            tracing::error!(err = %e, "failed to persist raft hard state");
-                        }
-                    }
+                    write_atomic(&self.hardstate_path, &serde_json::to_vec(&hs)?).await?;
                 }
                 Effect::ApplyCommitted(entries) => {
                     self.apply_committed(entries).await;
@@ -337,9 +354,7 @@ impl Driver {
                     last_included_index,
                     data,
                 } => {
-                    if let Err(e) = write_atomic(&self.snapshot_path, &data).await {
-                        tracing::error!(err = %e, "failed to persist raft snapshot bytes");
-                    }
+                    write_atomic(&self.snapshot_path, &data).await?;
                     self.install_snapshot(last_included_index, &data).await;
                 }
                 Effect::ProposeRejected { leader_hint: _ } => {
@@ -358,21 +373,33 @@ impl Driver {
             }
         }
 
-        self.resolve_committed_proposals();
+        self.answer_proposals();
+        Ok(())
     }
 
-    /// Resolves any pending proposals whose index is now `<= commit_index`.
-    fn resolve_committed_proposals(&mut self) {
+    /// Answers every pending proposal whose fate is now known: committed, or
+    /// replaced in the log by another leader's entry.
+    fn answer_proposals(&mut self) {
         let commit_index = self.node.commit_index();
-        let mut still_pending = Vec::with_capacity(self.pending.len());
-        for p in self.pending.drain(..) {
-            if p.index <= commit_index {
-                let _ = p.respond.send(ProposeOutcome::Committed { index: p.index });
+        let first_index = self.node.snapshot_index() + 1;
+        for p in std::mem::take(&mut self.pending) {
+            let still_ours = p
+                .index
+                .checked_sub(first_index)
+                .and_then(|pos| self.node.log().get(pos as usize))
+                .is_some_and(|entry| entry.term == p.term);
+            let outcome = if !still_ours {
+                ProposeOutcome::NotLeader {
+                    leader_hint: self.node.current_leader(),
+                }
+            } else if p.index <= commit_index {
+                ProposeOutcome::Committed { index: p.index }
             } else {
-                still_pending.push(p);
-            }
+                self.pending.push(p);
+                continue;
+            };
+            let _ = p.respond.send(outcome); // the client may have hung up
         }
-        self.pending = still_pending;
     }
 
     async fn apply_committed(&mut self, entries: Vec<Entry>) {

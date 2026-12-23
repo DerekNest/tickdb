@@ -1,0 +1,8 @@
+/target/
+/bench/tickdb_bench_rs/target/
+/bench/data/
+/data/
+__pycache__/
+*.pyc
+.DS_Store
+.claude/

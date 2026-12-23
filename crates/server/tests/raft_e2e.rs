@@ -400,3 +400,126 @@ async fn http_ingest_routes_through_raft_consensus() {
         assert_eq!(count, 1, "node {i} should have exactly the one trade");
     }
 }
+
+// ── What a client is told when leadership changes under its write ────────────
+
+/// Speaks the transport's wire format (4-byte big-endian length, JSON) for a
+/// peer the test plays by hand.
+struct FakePeer {
+    to_node: tokio::net::TcpStream,
+    from_node: tokio::net::TcpStream,
+}
+
+impl FakePeer {
+    async fn connect(listener: &TcpListener, node: SocketAddr) -> Self {
+        let (from_node, _) = listener.accept().await.unwrap();
+        let to_node = loop {
+            // The node's own listener may not be bound yet.
+            match tokio::net::TcpStream::connect(node).await {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        };
+        FakePeer { to_node, from_node }
+    }
+
+    async fn send(&mut self, msg: &raft::Message) {
+        use tokio::io::AsyncWriteExt;
+        let bytes = serde_json::to_vec(&serde_json::json!({ "RaftMessage": msg })).unwrap();
+        let len = (bytes.len() as u32).to_be_bytes();
+        self.to_node.write_all(&len).await.unwrap();
+        self.to_node.write_all(&bytes).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> raft::Message {
+        use tokio::io::AsyncReadExt;
+        let len = self.from_node.read_u32().await.unwrap() as usize;
+        let mut buf = vec![0u8; len];
+        self.from_node.read_exact(&mut buf).await.unwrap();
+        let mut frame: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        serde_json::from_value(frame["RaftMessage"].take()).unwrap()
+    }
+}
+
+/// A leader accepts a write, then loses leadership before replicating it,
+/// and the new leader commits something else at the same log index. The
+/// client must not be told its write committed: it is gone.
+#[tokio::test]
+async fn write_overwritten_by_a_new_leader_is_not_reported_as_committed() {
+    use raft::{Entry, Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_addr = free_addr().await;
+    let dirs = (TempDir::new(), TempDir::new());
+    let engine = Arc::new(AsyncMutex::new(
+        Engine::open(dirs.0.path(), FsyncPolicy::Never).unwrap(),
+    ));
+    // Node 0 is real. Peer 1 is played by this test and peer 2 is down.
+    let config = ClusterConfig {
+        node_id: 0,
+        bind_addr: node_addr,
+        peer_addrs: HashMap::from([
+            (1, listener.local_addr().unwrap().to_string()),
+            (2, free_addr().await.to_string()),
+        ]),
+        raft_dir: dirs.1.path().to_path_buf(),
+    };
+    let handle = raft_runtime::spawn(config, engine.clone()).await.unwrap();
+    let mut peer = FakePeer::connect(&listener, node_addr).await;
+
+    // Vote for node 0 until it leads, and note the term and no-op it leads with.
+    let (term, noop_index) = loop {
+        match peer.recv().await {
+            Message::RequestVote { term, .. } => {
+                peer.send(&Message::RequestVoteResponse {
+                    term,
+                    vote_granted: true,
+                    voter_id: 1,
+                })
+                .await;
+            }
+            Message::AppendEntries { term, entries, .. } => {
+                break (term, entries.last().expect("the no-op").index);
+            }
+            _ => {}
+        }
+    };
+
+    // The write is accepted at the next index, and nobody acknowledges it.
+    let write = ReplicatedWrite {
+        symbol: "BTCUSDT".to_string(),
+        trades: sample_trades(10),
+    };
+    let pending = tokio::spawn(async move { handle.propose(write).await });
+    loop {
+        if let Message::AppendEntries { entries, .. } = peer.recv().await {
+            if entries.last().is_some_and(|e| !e.payload.is_empty()) {
+                break;
+            }
+        }
+    }
+
+    // Peer 1 now leads a later term and has committed its own two entries at
+    // the indexes of node 0's no-op and of the write.
+    let entry = |index| Entry {
+        term: term + 1,
+        index,
+        payload: Vec::new(),
+    };
+    peer.send(&Message::AppendEntries {
+        term: term + 1,
+        leader_id: 1,
+        prev_log_index: noop_index - 1,
+        prev_log_term: 0,
+        entries: vec![entry(noop_index), entry(noop_index + 1)],
+        leader_commit: noop_index + 1,
+    })
+    .await;
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("the client must get an answer once its write is known to be lost")
+        .unwrap();
+    assert_eq!(answer, Err(Some(1)), "the write was overwritten");
+    assert!(engine.lock().await.intern_symbol_ro("BTCUSDT").is_none());
+}
