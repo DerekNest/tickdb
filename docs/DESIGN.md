@@ -250,10 +250,18 @@ CI runs `bench/chaos_demo.sh` on every pull request: it starts three
 containers, writes, kills the leader's container, restarts it, and compares
 the trades, VWAP and bars of all three nodes with the data that was sent.
 
-Known limit: the server does not call `compact_log`, and it rewrites the
-whole log on every change, so a replicated cluster slows down as it takes in
-data. On a busy laptop the leader began missing heartbeats at about 40,000
-trades. Single-node mode has no Raft log and is not affected.
+Each node keeps its Raft state in two files (`crates/server/src/raft_store.rs`):
+`hardstate.json` for the term, vote and snapshot boundary, and `raft.log`,
+where new entries are appended and synced. Until December 22, 2026 the whole
+log was one JSON file, rewritten for every write. On a busy laptop the
+leader fell behind its own heartbeats at 36,000 to 96,000 trades, depending
+on the run, and ingest stopped. With the append-only log, batches of 2,000
+trades took 23-47 ms each from the first to past 362,000 trades, where the
+test ended.
+
+Known limit: the server still never calls `compact_log`. The log stays in
+memory, grows with everything ever ingested and is replayed into storage
+when a node restarts. Single-node mode has no Raft log and is not affected.
 
 Verified against a genuine 3-process cluster
 (not just the simulator) over real TCP sockets on localhost: election

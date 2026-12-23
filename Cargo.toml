@@ -47,3 +47,8 @@ lto = "thin"
 
 [profile.bench]
 inherits = "release"
+
+# The simulation and property tests are heavy. Optimizing them keeps overflow
+# checks and debug assertions on, and takes minutes off a CI run.
+[profile.test]
+opt-level = 2
