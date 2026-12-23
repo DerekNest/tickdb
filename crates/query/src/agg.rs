@@ -8,8 +8,8 @@ use crate::error::Error;
 /// `RUSTFLAGS="-C target-cpu=native"`.  Verified via `cargo asm` — see
 /// DESIGN.md §Phase 2 for findings.
 ///
-/// Hand SIMD (`std::simd`) is a stretch goal; the auto-vectorized version
-/// already hits the ≥100M rows/sec/core target on M-series and Ryzen.
+/// Hand SIMD (`std::simd`) is a stretch goal. The original target of 100M
+/// rows/sec/core is not met: one thread does about 61–80M (docs/BENCHMARKS.md).
 ///
 /// # Bucket indexing
 ///
@@ -241,6 +241,18 @@ impl BarSpec {
                 batch.exponent,
                 &batch.size,
             )),
+            ScanUnit::Overlap(_) => {
+                let mut runs = Vec::new();
+                for batch in unit.batches()? {
+                    runs.extend(self.runs(
+                        &batch.ts,
+                        &batch.price_mantissa,
+                        batch.exponent,
+                        &batch.size,
+                    ));
+                }
+                Ok(runs)
+            }
         }
     }
 
@@ -436,6 +448,16 @@ fn vwap_sums_of_unit(
             batch.exponent,
             &batch.size,
         ),
+        ScanUnit::Overlap(_) => {
+            for batch in unit.batches()? {
+                sums.add_rows_in_range(
+                    &batch.ts,
+                    &batch.price_mantissa,
+                    batch.exponent,
+                    &batch.size,
+                );
+            }
+        }
     }
     Ok(sums)
 }
@@ -674,6 +696,11 @@ fn top_n_of_unit(
             top.add_rows(&ts, &size, &trade_id);
         }
         ScanUnit::Batch(batch) => top.add_rows(&batch.ts, &batch.size, &batch.trade_id),
+        ScanUnit::Overlap(_) => {
+            for batch in unit.batches()? {
+                top.add_rows(&batch.ts, &batch.size, &batch.trade_id);
+            }
+        }
     }
     if let Some(last) = top.last_place() {
         bound.fetch_max(last.volume, Ordering::Relaxed);

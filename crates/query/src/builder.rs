@@ -199,6 +199,8 @@ impl<'e> AsOfBuilder<'e> {
         }
     }
 
+    /// Joins the left trades with `ts_start <= ts <= ts_end`. A right trade from
+    /// before `ts_start` can still be matched, within the tolerance.
     pub fn range(mut self, ts_start: i64, ts_end: i64) -> Self {
         self.ts_start = ts_start;
         self.ts_end = ts_end;
@@ -230,9 +232,12 @@ impl<'e> AsOfBuilder<'e> {
             return Err(Error::InvalidTolerance(self.tolerance_ns));
         }
 
-        // Collect both streams sorted.
+        // Collect both streams sorted. The range picks the left rows. The first
+        // of them may match a right row from before the range, as long as it is
+        // within the tolerance, so the right side starts that much earlier.
+        let right_start = self.ts_start.saturating_sub(self.tolerance_ns);
         let left_raw = collect_all(self.engine, left_id, self.ts_start, self.ts_end)?;
-        let right_raw = collect_all(self.engine, right_id, self.ts_start, self.ts_end)?;
+        let right_raw = collect_all(self.engine, right_id, right_start, self.ts_end)?;
 
         let left: Vec<FlatTrade> = left_raw
             .into_iter()
