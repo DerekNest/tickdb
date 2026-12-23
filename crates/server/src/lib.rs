@@ -1,6 +1,7 @@
 pub mod arrow_convert;
 pub mod error;
 pub mod raft_runtime;
+pub mod raft_store;
 pub mod raft_transport;
 pub mod routes;
 pub mod snapshot_bundle;
