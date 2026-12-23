@@ -35,7 +35,7 @@ A reader locates the footer by:
 
 ```
 Bytes  0– 3  magic        u8[4]   "TKDB"
-Bytes  4– 5  version      u16     1
+Bytes  4– 5  version      u16     2 (1 before December 22, 2026; see §1.5)
 Bytes  6– 7  flags        u16     reserved, must be 0
 Bytes  8–15  created_unix_s i64   wall-clock creation time (informational only)
 ```
@@ -44,29 +44,32 @@ Bytes  8–15  created_unix_s i64   wall-clock creation time (informational only
 
 Each block holds up to 65,536 rows of **a single symbol**. Its compressed bytes are stored contiguously in the data region; the block index in the footer records the file offset.
 
-**Domain-encoded body** (before outer compression):
+**Body:** the five columns, each compressed on its own.
 
 ```
-[ts_len:       u32 LE] [ts_bytes:       ts_len  bytes]
-[price_len:    u32 LE] [price_bytes:    price_len bytes]
-[size_len:     u32 LE] [size_bytes:     size_len  bytes]
-[side_len:     u32 LE] [side_bytes:     side_len  bytes]
-[trade_id_len: u32 LE] [trade_id_bytes: trade_id_len bytes]
+[ts_len:       u32 LE] [ts:       ts_len  bytes, compressed]
+[price_len:    u32 LE] [price:    price_len bytes, compressed]
+[size_len:     u32 LE] [size:     size_len  bytes, compressed]
+[side_len:     u32 LE] [side:     side_len  bytes, compressed]
+[trade_id_len: u32 LE] [trade_id: trade_id_len bytes, compressed]
 ```
 
-Column encodings:
+A query decompresses only the columns it reads. VWAP, for example, never
+touches `ts`, `side` or `trade_id`.
 
-| Column     | Encoding                                  |
-|------------|-------------------------------------------|
-| `ts`       | delta-of-delta + zigzag + LEB128 varint   |
-| `price`    | delta + zigzag + LEB128 varint (mantissa) |
-| `size`     | plain LEB128 varint                       |
-| `side`     | run-length: `(value u8, run LEB128)*`     |
-| `trade_id` | plain LEB128 varint                       |
+Column encodings, before compression:
 
-`symbol` is not stored in the block body — it is the block's identity (recorded once in the block index entry).
+| Column     | Encoding                                                   |
+|------------|------------------------------------------------------------|
+| `ts`       | unit, then deltas: zigzag + LEB128 varint (§5.3)           |
+| `price`    | the same, on mantissas at the block's exponent             |
+| `size`     | unit, then plain LEB128 varint (§5.3)                      |
+| `side`     | run-length: `(value u8, run LEB128)*` (§5.4)               |
+| `trade_id` | unit, then deltas, with the id's 64 bits read as an i64    |
 
-**Outer compression** wraps the entire domain-encoded body:
+`symbol` is not stored in the block body — it is the block's identity (recorded once in the block index entry). Neither is the price exponent, which is in the block index entry too.
+
+**Compression** of every column in the block:
 
 | `encoding_flags` bits [1:0] | Method           |
 |-----------------------------|------------------|
@@ -74,7 +77,7 @@ Column encodings:
 | `0b01`                      | LZ4 (reserved)   |
 | `0b10`                      | zstd level 3     |
 
-The CRC32c in the block index entry covers the **compressed** bytes exactly as stored on disk.
+The CRC32c in the block index entry covers the whole body, exactly as stored on disk.
 
 ### 1.4 Footer
 
@@ -94,13 +97,20 @@ The CRC32c in the block index entry covers the **compressed** bytes exactly as s
     [min_price:      i64]   mantissa at block exponent
     [max_price:      i64]   mantissa at block exponent
     [exponent:       i8]    shared price exponent for this block
-    [file_offset:    u64]   byte offset of the compressed block body
-    [byte_len:       u32]   byte length of the compressed block body
-    [crc32c:         u32]   crc32c of the compressed block body
+    [file_offset:    u64]   byte offset of the block body
+    [byte_len:       u32]   byte length of the block body
+    [crc32c:         u32]   crc32c of the block body
     [encoding_flags: u16]   bits [1:0] = compression method; bits [15:2] reserved
 ```
 
 **Block ordering within the footer index:** sorted by `(symbol_id ASC, min_ts ASC)`. This allows `(symbol_id, ts_range)` queries to binary-search directly into the block index.
+
+### 1.5 Version 1
+
+Files written before December 22, 2026 have version 1 in the header. They are still readable (`crates/format/tests/fixtures/v1.tkdb` is one, written by the old code, and a test reads it), and compaction rewrites them as version 2. Only the block body differs:
+
+- The five length-prefixed columns are compressed **together**, as one zstd frame. The lengths are inside the frame and count uncompressed bytes.
+- `ts` is delta-of-delta (§5.5), `price` has its own header (§5.6), and `size` and `trade_id` are plain varints with no unit.
 
 ---
 
@@ -190,7 +200,28 @@ decode(u) = (u >> 1) ^ -(u & 1)
 
 Maps small-magnitude signed values to small unsigned values for effective LEB128 compression of negative numbers.
 
-### 5.3 Delta-of-delta (timestamps)
+### 5.3 Integer columns
+
+A column starts with its **unit**: the largest number that divides every value in the column (1 if they are all 0). The values are stored divided by it.
+
+```
+deltas: [unit: varint] [v[i]/unit - v[i-1]/unit : zigzag+varint] ...    where v[-1] = 0
+plain:  [unit: varint] [v[i]/unit               : varint] ...
+```
+
+The unit removes precision the data does not have. Binance sends times in microseconds, stored here as nanoseconds, and BTCUSDT prices and sizes with eight decimals of which it uses two and five. Without the unit, a one-cent price move would be stored as 1,000,000.
+
+Subtraction and addition wrap around, so any 64-bit values survive the round trip.
+
+### 5.4 Run-length encoding (side column)
+
+```
+[value: u8][run: LEB128 u64][value: u8][run: LEB128 u64]...
+```
+
+Decoder clamps each run to the number of remaining rows needed, preventing OOM on corrupt data.
+
+### 5.5 Version 1: delta-of-delta (timestamps)
 
 ```
 [first_ts:    i64 LE, 8 bytes]
@@ -200,9 +231,9 @@ Maps small-magnitude signed values to small unsigned values for effective LEB128
 [dod[n-1]:    zigzag+varint]
 ```
 
-For regularly-arriving ticks (constant inter-arrival time), `dod ≈ 0` for all rows, encoding each dod in 1 byte. Empirically within ~15% of Gorilla bit-packing on Binance aggTrade data while being significantly simpler.
+For regularly-arriving ticks (constant inter-arrival time), `dod ≈ 0` for all rows, encoding each dod in 1 byte. Real trades are not regular: on a day of BTCUSDT, plain deltas come out smaller (see `docs/DESIGN.md`).
 
-### 5.4 Price encoding (delta + zigzag + varint)
+### 5.6 Version 1: price
 
 All prices in a block are normalised to a common exponent (the minimum exponent present in the block). Mantissa deltas are then zigzag+varint encoded.
 
@@ -216,24 +247,16 @@ Block-level price header (2 bytes before the mantissa stream):
 
 Prices that would overflow i64 at the common exponent go into separate blocks. Files written before December 22, 2026 can instead have such a block that falls back to the f64-XOR path: each price is converted to f64, the first stored raw (8 bytes LE), and successive values stored as `zigzag(bits(f64[i]) XOR bits(f64[i-1]))` varint.
 
-### 5.5 Run-length encoding (side column)
-
-```
-[value: u8][run: LEB128 u64][value: u8][run: LEB128 u64]...
-```
-
-Decoder clamps each run to the number of remaining rows needed, preventing OOM on corrupt data.
-
 ---
 
 ## 6. Independent reader checklist
 
 To write an independent reader:
 
-1. Seek to `EOF - 12`; read `footer_len` (u32 LE), `footer_crc` (u32 LE), verify magic `"TKDB"`.
+1. Seek to `EOF - 12`; read `footer_len` (u32 LE), `footer_crc` (u32 LE), verify magic `"TKDB"`. Read the version from the header.
 2. Seek to `EOF - 12 - footer_len`; read `footer_len` bytes; verify `crc32c == footer_crc`.
 3. Decode the footer: symbol dict, then block index (59 bytes per entry, count-prefixed).
 4. For each desired block: seek to `file_offset`, read `byte_len` bytes, verify `crc32c`.
-5. Decompress according to `encoding_flags` bits [1:0].
-6. Parse length-prefixed column sections; decode each column with its encoder.
+5. Find the five length-prefixed columns. Version 1: decompress the body first.
+6. Version 2: decompress each column you need, according to `encoding_flags` bits [1:0]. Decode it (§5).
 7. Reconstruct trades: `symbol` from the block index entry, other fields from column batches.

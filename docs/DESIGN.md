@@ -38,30 +38,41 @@ Incrementally updated. Each milestone appends its section.
 
 ### Encoding choices
 
-**Why delta-of-delta for timestamps?**
+The layout is in `docs/FORMAT.md`. The numbers here are from one real day,
+Binance BTCUSDT aggTrades of December 15, 2026 (1,890,915 trades), after
+zstd. The choices were first made on synthetic data and version 1 of the
+format; several did not survive the real data, and version 2 (December 22,
+2026) replaced them.
 
-For regularly-arriving ticks (e.g., Binance aggTrades at ~1 kHz), timestamps form a near-arithmetic sequence. If ticks arrive every 1 ms:
+**Why does every column store a unit?**
 
-```
-delta[i]     = ts[i] - ts[i-1]      ≈ 1_000_000  (ns)
-dod[i]       = delta[i] - delta[i-1] ≈ 0
-```
+Binance sends times in microseconds and prices and sizes with eight decimals. BTCUSDT uses two decimals for prices and five for sizes. Version 1 stored all the unused digits, so a one-cent move was a delta of 1,000,000 and took three bytes. zstd cannot recover that from varints. Version 2 divides each column by its greatest common divisor first, and stores the divisor once per block.
 
-Most DoD values cluster near zero, so zigzag + LEB128 encodes them in 1 byte vs. 8 bytes raw. Measured on BTCUSDT aggTrades: ~1.1 bytes/timestamp vs. 8 bytes raw.
+**Why plain deltas for timestamps, and not delta-of-delta?**
 
-We use varint-DoD rather than Gorilla-style bit-packing (Facebook's gorilla paper, VLDB 2015). Gorilla needs a bit-level writer and bucket-based lookup tables; varint-DoD is ~80 lines of code and within ~15% in practice. The simplicity is worth the throughput difference at this scale. **This tradeoff is deliberate and documented** — if Phase 4 benchmarks show timestamp encoding is a bottleneck, Gorilla is the upgrade path.
+Version 1 used delta-of-delta, which is right for ticks at a steady rate: the gaps are equal and their differences are zero. Real trades come in bursts. One gap says little about the next, and the difference of two gaps is noisier than either. On the real day delta-of-delta takes 1.44 bytes per timestamp and plain deltas take 1.16.
+
+An earlier version of this document said delta-of-delta took about 1.1 bytes on BTCUSDT and was within 15% of Gorilla's bit-packing. Neither had been measured on real data.
 
 **Why delta + zigzag for prices?**
 
-Trade prices within a symbol are highly autocorrelated — consecutive prices differ by 1–10 ticks. A tick on BTCUSDT at $50,000 with 2 decimal places has mantissa ≈ 5,000,000; a tick move is ±1 in mantissa. Zigzag of ±1 = 1–3 LEB128 byte vs. 8 bytes raw.
+Consecutive prices are close or equal. Zigzag turns a small move in either direction into a small unsigned number, which takes one or two bytes instead of eight.
 
-**Why plain varint for sizes?**
+**Why no deltas for sizes?**
 
 Trade sizes are erratic: [100, 10000, 1, 500000, 25]. Deltas of this sequence are larger-magnitude than the raw values, so delta encoding actively hurts. Plain LEB128 exploits the size skew (most trades are small) without making large trades worse.
 
+**Why deltas for trade ids?**
+
+They count up by one within a symbol, so the deltas are a run of ones and compress to almost nothing. Version 1 stored the ids themselves.
+
 **Why RLE for side?**
 
-Aggressor side exhibits strong autocorrelation in real order flow — momentum bursts of 50+ consecutive buy-aggressive trades are common. RLE reduces a 50-buy run to 2 bytes.
+An order that sweeps several price levels leaves several trades on the same side, so sides come in runs. On the real day a run is 12 trades long on average (the median is 2), and 38% of all trades are in runs of 50 or more. A run of 50 takes 2 bytes.
+
+**Why compress each column by itself?**
+
+In version 1 the five columns of a block shared one zstd frame, so a VWAP had to decompress timestamps, sides and trade ids to throw them away. With a frame per column a query decompresses what it reads. Queries take roughly half the time they did (`docs/BENCHMARKS.md`).
 
 ### WAL durability model
 
@@ -107,8 +118,8 @@ step are in `docs/PERF_LOG.md`, and the profile that motivated it is in
   only the columns it reads. VWAP decodes price and size. OHLCV decodes ts,
   price and size. Top-N decodes size, and ts and trade_id only for a block
   with a row that could make the list. A block whose zone map lies inside
-  the query range needs no ts check. The five columns of a block still share
-  one zstd frame, so all of them are decompressed either way.
+  the query range needs no ts check. Since format version 2 each column is
+  its own zstd frame, so the others are not decompressed either.
 - *Per-block partial results on several threads.* The query lists the blocks
   it must visit and worker threads take block numbers from a shared counter
   (`std::thread::scope`, no new dependency). Each worker turns its block into

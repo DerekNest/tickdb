@@ -1,4 +1,5 @@
 pub mod compress;
+pub mod delta;
 pub mod dict;
 pub mod dod;
 pub mod dz;
@@ -30,6 +31,8 @@ mod error {
             "corrupt block: crc32c mismatch (stored {stored:#010x}, computed {computed:#010x})"
         )]
         Crc32Mismatch { stored: u32, computed: u32 },
+        #[error("segment format version {0} is not supported")]
+        UnsupportedVersion(u16),
         #[error("unknown compression flag: {0:#04x}")]
         UnknownCompression(u8),
         #[error("lz4 decompression failed: {0}")]

@@ -1,6 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use format::dz::Decimal64;
-use format::{compress, dod, dz, rle, size_col};
+use format::{compress, delta, dod, dz, rle, size_col};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -112,35 +112,32 @@ fn bench_size_col(c: &mut Criterion) {
 /// sides, and trade ids counting up from 1.
 struct Columns {
     ts: Vec<i64>,
-    prices: Vec<Decimal64>,
+    mantissas: Vec<i64>,
     sizes: Vec<u64>,
     sides: Vec<u8>,
-    trade_ids: Vec<u64>,
+    trade_ids: Vec<i64>,
 }
 
 fn synthetic_columns(n: usize) -> Columns {
     let mut rng = StdRng::seed_from_u64(42);
     let mut ts = Vec::with_capacity(n);
-    let mut prices = Vec::with_capacity(n);
+    let mut mantissas = Vec::with_capacity(n);
     let mut t = 1_705_276_800_000_000_000i64;
     let mut mantissa = 4_300_000i64;
     for _ in 0..n {
         t += 1_000_000_000 + rng.gen_range(-50_000_000..=50_000_000);
         mantissa += rng.gen_range(-2..=2);
         ts.push(t);
-        prices.push(Decimal64 {
-            mantissa,
-            exponent: -2,
-        });
+        mantissas.push(mantissa);
     }
     Columns {
         ts,
-        prices,
+        mantissas,
         sizes: (0..n)
             .map(|_| rng.gen_range(100_000..200_000_000))
             .collect(),
         sides: (0..n).map(|_| rng.gen_range(0..2)).collect(),
-        trade_ids: (1..=n as u64).collect(),
+        trade_ids: (1..=n as i64).collect(),
     }
 }
 
@@ -161,11 +158,11 @@ fn encode_columns(c: &Columns) -> Encoded {
         side: Vec::new(),
         trade_id: Vec::new(),
     };
-    dod::encode(&c.ts, &mut e.ts);
-    dz::encode(&c.prices, &mut e.price);
-    size_col::encode(&c.sizes, &mut e.size);
+    delta::encode_deltas(&c.ts, &mut e.ts);
+    delta::encode_deltas(&c.mantissas, &mut e.price);
+    delta::encode_plain(&c.sizes, &mut e.size);
     rle::encode(&c.sides, &mut e.side);
-    size_col::encode(&c.trade_ids, &mut e.trade_id);
+    delta::encode_deltas(&c.trade_ids, &mut e.trade_id);
     e
 }
 
@@ -176,42 +173,43 @@ fn bench_columns(c: &mut Criterion) {
     let mut group = c.benchmark_group("column");
     group.throughput(Throughput::Elements(N as u64));
     group.bench_function("ts", |b| {
-        b.iter(|| dod::decode(black_box(&enc.ts), N).unwrap());
+        b.iter(|| delta::decode_deltas(black_box(&enc.ts), N, |v| v).unwrap());
     });
     group.bench_function("price_mantissa", |b| {
-        b.iter(|| dz::decode_mantissas(black_box(&enc.price), N).unwrap());
+        b.iter(|| delta::decode_deltas(black_box(&enc.price), N, |v| v).unwrap());
     });
     group.bench_function("size", |b| {
-        b.iter(|| size_col::decode(black_box(&enc.size), N).unwrap());
+        b.iter(|| delta::decode_plain(black_box(&enc.size), N).unwrap());
     });
     group.bench_function("trade_id", |b| {
-        b.iter(|| size_col::decode(black_box(&enc.trade_id), N).unwrap());
+        b.iter(|| delta::decode_deltas(black_box(&enc.trade_id), N, |v| v as u64).unwrap());
     });
     group.finish();
 }
 
-/// Decompressing one realistic zstd-compressed block body.
+/// Decompressing the five columns of one realistic block, each its own zstd
+/// frame as `segment::encode_block` writes them.
 fn bench_block(c: &mut Criterion) {
     let enc = encode_columns(&synthetic_columns(N));
-
-    // Same layout as `segment::encode_block`: each column as
-    // [len: u32 LE][bytes], in the order ts, price, size, side, trade_id.
-    let mut body = Vec::new();
-    for col in [&enc.ts, &enc.price, &enc.size, &enc.side, &enc.trade_id] {
-        body.extend_from_slice(&(col.len() as u32).to_le_bytes());
-        body.extend_from_slice(col);
-    }
-    let mut compressed = Vec::new();
-    compress::compress(&body, compress::COMPRESS_ZSTD3, &mut compressed).unwrap();
+    let columns = [enc.ts, enc.price, enc.size, enc.side, enc.trade_id];
+    let compressed: Vec<Vec<u8>> = columns
+        .iter()
+        .map(|column| {
+            let mut out = Vec::new();
+            compress::compress(column, compress::COMPRESS_ZSTD3, &mut out).unwrap();
+            out
+        })
+        .collect();
 
     let mut group = c.benchmark_group("block");
-    group.throughput(Throughput::Bytes(body.len() as u64));
-    // The bound the segment reader passes for a full block (see
-    // `segment::max_body_len`): 42 bytes per row plus 20.
-    let max_len = 42 * N + 20;
+    let raw: usize = columns.iter().map(Vec::len).sum();
+    group.throughput(Throughput::Bytes(raw as u64));
     group.bench_function("decompress", |b| {
         b.iter(|| {
-            compress::decompress(black_box(&compressed), compress::COMPRESS_ZSTD3, max_len).unwrap()
+            for (column, stored) in columns.iter().zip(&compressed) {
+                compress::decompress(black_box(stored), compress::COMPRESS_ZSTD3, column.len())
+                    .unwrap();
+            }
         });
     });
     group.finish();

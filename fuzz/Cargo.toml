@@ -39,3 +39,9 @@ name = "fuzz_rle"
 path = "fuzz_targets/fuzz_rle.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_delta"
+path = "fuzz_targets/fuzz_delta.rs"
+test = false
+doc = false
